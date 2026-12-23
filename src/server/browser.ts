@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,7 +18,15 @@ const TAP_SLOP = 12;
 const TITLE_POLL_MS = 1_500;
 const AWAY = -20_000;
 const PROFILE_WAIT_MS = 10_000;
+const PAGE_CHECK_MS = 8_000;
+/** Unanswered checks in a row, each of 15 seconds, before Chrome counts as stuck. */
+const MAX_SILENCE = 3;
 const PAGE_SCRIPT = readFileSync(join(import.meta.dirname, "page.js"), "utf8");
+/**
+ * These open a window on the PC that a phone can neither see nor answer. Sites check for them, as Firefox and Safari
+ * have none, and then use an ordinary file field or download, which do work from a phone.
+ */
+const NO_FILE_PICKERS = "for (const name of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']) delete globalThis[name]";
 const KEYS = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27 } as const;
 
 type Page = {
@@ -25,10 +34,31 @@ type Page = {
   session: string;
   title: string;
   url: string;
+  /** The same, but only as navigation events tell. `url` can be ahead of them. */
+  location: string;
+  /** How often it went to another address. */
+  moves: number;
   loading: boolean;
   openerId: string | undefined;
   back: boolean;
   forward: boolean;
+  desktop: boolean;
+  crashed: boolean;
+  /** Does not react. Unlike a crashed page it may recover. */
+  hung: boolean;
+};
+
+/** Something a page waits to have answered. Kept while no phone is there, for the one that connects next. */
+type Prompt = {
+  session: string;
+  page: Page | undefined;
+  message: Extract<ServerMessage, { type: "dialog" | "signIn" | "file" }>;
+  /** For a file: the field it goes in. Holding it keeps the page from discarding one it never displayed. */
+  input?: string;
+  /** And the address the page had then, in its own words. */
+  address?: string;
+  /** For Chrome's sign-in box: which kind. */
+  dialogType?: string;
 };
 
 export function findChrome(): string {
@@ -69,17 +99,20 @@ export class Browser extends EventEmitter {
   #owners = new Map<string, Page>();
   #activeId: string | null = null;
   #viewport: Viewport | null = null;
-  #desktop = false;
   #screencast = false;
   #mobileAgent: object = {};
   #picker: { session: string; contextId: number } | null = null;
-  #fileInput: { session: string; backendNodeId: number } | null = null;
-  #dialogSession: string | null = null;
+  #prompts = new Map<string, Prompt>();
   #downloads = new Set<string>();
   #shown = false;
+  #restored = new Set<string>();
+  #fitted = "";
   #awayWindows = new Set<number>();
   #exited: Promise<void>;
   #touches: Promise<void> = Promise.resolve();
+  #checking = false;
+  /** The page that has fingers on it. */
+  #touching: string | null = null;
   #tap: { at: number; point: TouchPoint; inFrame: Promise<boolean> } | null = null;
 
   private constructor(process: ChildProcess) {
@@ -98,7 +131,8 @@ export class Browser extends EventEmitter {
     this.#listen();
   }
 
-  static async launch(profileDir: string, extraArgs: string[] = []): Promise<Browser> {
+  /** `viewport` is the phone it opens for, so tabs from the last session load at its size. */
+  static async launch(profileDir: string, extraArgs: string[] = [], viewport: Viewport | null = null): Promise<Browser> {
     await profileFree(profileDir);
     const child = spawn(
       findChrome(),
@@ -128,6 +162,7 @@ export class Browser extends EventEmitter {
       { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], windowsHide: true },
     );
     const browser = new Browser(child);
+    browser.#viewport = viewport;
     try {
       await browser.#setup();
       return browser;
@@ -182,11 +217,42 @@ export class Browser extends EventEmitter {
         );
         if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? "The capture extension failed");
         await this.#cdp.send("Target.detachFromTarget", { sessionId });
-        if (result.value) return this.#activate(result.value.activeId);
+        if (result.value) {
+          this.#activate(result.value.activeId);
+          this.#restored = new Set(this.#pages.keys());
+          this.#asPhone();
+          return;
+        }
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     throw new Error("The capture extension did not start");
+  }
+
+  /**
+   * Chrome asks for the tabs of the last session before it can be told to act as a phone, so some sites send their
+   * desktop page. Asks again once such a tab is in front. A page that says it fits a phone is left alone.
+   */
+  #asPhone(): void {
+    const page = this.#active;
+    if (!page || !this.#viewport || !this.#restored.delete(page.id) || page.desktop) return;
+    const expression = `/width\\s*=\\s*device-width/.test(document.querySelector("meta[name=viewport]")?.content)`;
+    // Not waited for: a slow page must not hold up the picture.
+    this.#cdp
+      .send("Runtime.evaluate", { expression, returnByValue: true }, page.session)
+      .then(({ result }) => (result.value ? undefined : this.#askAgain(page)))
+      .catch(() => {});
+  }
+
+  /**
+   * Gets the page again from its address. Never Page.reload, which repeats a form that was sent, such as a payment,
+   * and Chrome does not say reliably which pages came from one.
+   */
+  async #askAgain(page: Page): Promise<void> {
+    const { currentIndex, entries } = await this.#cdp.send("Page.getNavigationHistory", {}, page.session);
+    const entry = entries[currentIndex];
+    if (/^https?:/.test(entry?.url) && entry.transitionType !== "form_submit")
+      await this.#cdp.send("Page.navigate", { url: entry.url }, page.session);
   }
 
   async quit(): Promise<void> {
@@ -228,6 +294,27 @@ export class Browser extends EventEmitter {
     const { windowId, bounds } = await this.#cdp.send("Browser.getWindowForTarget", { targetId: this.#activeId });
     if (bounds.windowState === "minimized") await this.#setBounds(windowId, { windowState: "normal" });
     await this.#activeSend("Page.bringToFront");
+    if (this.#viewport) await this.#refit();
+    else await this.#emulateAll(); // No phone: whoever is at the PC gets normal pages.
+  }
+
+  /** Puts it away again. The phone goes on. */
+  async hideWindow(): Promise<void> {
+    this.#shown = false;
+    for (const id of this.#pages.keys()) await this.#tuckAway(id).catch(() => {});
+    await this.#refit();
+  }
+
+  /** A change to its window gives the page the window's size, and the phone would see all of it. Back to phone size. */
+  async #refit(): Promise<void> {
+    if (!this.#activeId || !this.#viewport) return;
+    const { bounds } = await this.#cdp.send("Browser.getWindowForTarget", { targetId: this.#activeId });
+    const now = JSON.stringify([this.#activeId, bounds.width, bounds.height, bounds.windowState]);
+    if (now === this.#fitted) return;
+    this.#fitted = now;
+    await this.#activeSend("Emulation.clearDeviceMetricsOverride");
+    await this.#emulateAll();
+    this.emit("capture");
   }
 
   get pid(): number | undefined {
@@ -236,6 +323,11 @@ export class Browser extends EventEmitter {
 
   get downloading(): boolean {
     return this.#downloads.size > 0;
+  }
+
+  /** The newest unanswered question of the page in front. */
+  get prompt(): ServerMessage | null {
+    return [...this.#prompts.values()].findLast(({ page }) => page?.id === this.#activeId)?.message ?? null;
   }
 
   get activeId(): string | null {
@@ -261,7 +353,8 @@ export class Browser extends EventEmitter {
       // Back on a fresh popup closes it, as on a phone.
       canGoBack: active !== undefined && (active.back || this.#pages.has(active.openerId ?? "")),
       canGoForward: active?.forward ?? false,
-      desktop: this.#desktop,
+      desktop: active?.desktop ?? false,
+      crashed: active !== undefined && (active.crashed || active.hung),
     };
   }
 
@@ -274,13 +367,6 @@ export class Browser extends EventEmitter {
     switch (message.type) {
       case "viewport":
         return this.setViewport(message.viewport);
-      case "desktop":
-        this.#desktop = message.on;
-        await this.#emulateAll();
-        this.#pushState();
-        this.emit("capture");
-        await this.#activeSend("Page.reload");
-        return;
       case "newTab": {
         const url = message.url ? resolveAddress(message.url) : "about:blank";
         const { targetId } = await this.#cdp.send("Target.createTarget", { url, background: true });
@@ -297,8 +383,14 @@ export class Browser extends EventEmitter {
     if (!page) return;
     const send = (method: string, params: object = {}) => this.#cdp.send(method, params, page.session);
     switch (message.type) {
+      case "desktop":
+        page.desktop = message.on;
+        await this.#emulate(page);
+        this.#pushState();
+        this.emit("capture");
+        return this.#askAgain(page);
       case "touch":
-        return this.#touch(page, message.phase, message.points.map((point) => this.#toPage(point)));
+        return this.#touch(page, message.phase, message.points.map((point) => this.#toPage(page, point)));
       case "text":
         return this.#type(message.text, send);
       case "key": {
@@ -326,6 +418,8 @@ export class Browser extends EventEmitter {
         return;
       }
       case "reload":
+        // Ends a script that never does, or the page would not get around to loading.
+        if (page.hung) await send("Runtime.terminateExecution");
         await send("Page.reload");
         return;
       case "stop":
@@ -344,24 +438,43 @@ export class Browser extends EventEmitter {
         return;
       }
       case "dialogReply":
-        if (this.#dialogSession)
-          await this.#cdp.send(
-            "Page.handleJavaScriptDialog",
-            { accept: message.accept, promptText: message.text ?? "" },
-            this.#dialogSession,
-          );
+      case "signInReply": {
+        const prompt = this.#prompts.get(message.id);
+        if (!prompt) return;
+        const { session, dialogType } = prompt;
+        if (message.type === "dialogReply") {
+          const reply = { accept: message.accept, promptText: message.text ?? "" };
+          await this.#cdp.send("Page.handleJavaScriptDialog", reply, session);
+          return;
+        }
+        const dialogId = message.id;
+        const fedCm = (method: string, params: object = {}) => this.#cdp.send(`FedCm.${method}`, { dialogId, ...params }, session);
+        if (!message.accept) await fedCm("dismissDialog", { triggerCooldown: false });
+        else if (message.account !== null) await fedCm("selectAccount", { accountIndex: message.account });
+        else await fedCm("clickDialogButton", { dialogButton: dialogType === "Error" ? "ErrorGotIt" : "ConfirmIdpLoginContinue" });
         return;
-      case "fileCancel":
-        this.#fileInput = null;
+      }
+      case "fileCancel": {
+        const { session, input } = this.#prompts.get(message.id) ?? {};
+        // As Chrome does, for a page that waits for either.
+        const functionDeclaration = "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })) }";
+        if (input) void this.#cdp.send("Runtime.callFunctionOn", { objectId: input, functionDeclaration }, session).catch(() => {});
+        this.#answered(message.id);
         return;
+      }
     }
   }
 
-  /** Null hands the browser back to whoever sits at the PC, at its normal window size. */
+  /** Null when the phone leaves. */
   async setViewport(viewport: Viewport | null): Promise<void> {
+    if (!viewport) this.releaseTouch();
+    // Chrome was started at this size already. Setting it again would start the picture twice.
+    else if (JSON.stringify(viewport) === JSON.stringify(this.#viewport)) return;
     this.#viewport = viewport;
-    await this.#emulateAll();
+    // Unseen pages stay as they are. At the window's size they would zoom to fill it, and be saved that way.
+    if (viewport || this.#shown) await this.#emulateAll();
     if (!viewport) return;
+    this.#asPhone();
     this.emit("capture");
     if (this.#screencast) await this.#startScreencast();
   }
@@ -372,14 +485,30 @@ export class Browser extends EventEmitter {
     if (on) await this.#startScreencast();
   }
 
-  get expectsFiles(): boolean {
-    return this.#fileInput !== null;
+  /** Whether the page still waits for the files asked for under this id. */
+  expectsFiles(id: string): boolean {
+    return this.#prompts.get(id)?.message.type === "file";
   }
 
-  async setFiles(files: string[]): Promise<void> {
-    const input = this.#fileInput;
-    this.#fileInput = null;
-    if (input) await this.#cdp.send("DOM.setFileInputFiles", { files, backendNodeId: input.backendNodeId }, input.session);
+  async #addressOf({ session }: Page): Promise<string> {
+    const { result } = await this.#cdp.send("Runtime.evaluate", { expression: "location.href", returnByValue: true }, session);
+    return result.value;
+  }
+
+  /** False if the page has moved on, as to another conversation, or `wanted` no longer holds. */
+  async setFiles(id: string, files: string[], wanted: () => boolean): Promise<boolean> {
+    const page = this.#prompts.get(id)?.page;
+    if (!page) return false;
+    // Chrome may not have told of a move yet. The page itself knows.
+    const address = await this.#addressOf(page);
+    const prompt = this.#prompts.get(id);
+    if (!prompt || address !== prompt.address || !wanted()) return false;
+    const { session, input } = prompt;
+    // Sent first: answering lets go of the field.
+    const done = this.#cdp.send("DOM.setFileInputFiles", { files, objectId: input }, session);
+    this.#answered(id);
+    await done;
+    return true;
   }
 
   /**
@@ -391,6 +520,7 @@ export class Browser extends EventEmitter {
   #touch(page: Page, phase: string, points: TouchPoint[]): Promise<void> {
     const at = Date.now();
     const send = (method: string, params: object) => void this.#cdp.send(method, params, page.session).catch(() => {});
+    this.#touching = points.length ? page.session : null;
     this.#touches = this.#touches.then(async () => {
       const [first] = points;
       if (phase === "touchStart") {
@@ -413,6 +543,17 @@ export class Browser extends EventEmitter {
       send("Input.dispatchTouchEvent", { type: phase, touchPoints: points });
     });
     return this.#touches;
+  }
+
+  /** Lifts fingers whose phone or tab is gone. Chrome would take the next tap for one more finger. */
+  releaseTouch(): void {
+    const session = this.#touching;
+    this.#touching = null;
+    if (!session) return;
+    this.#touches = this.#touches.then(() => {
+      this.#tap = null;
+      void this.#cdp.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] }, session).catch(() => {});
+    });
   }
 
   #hasFrames(page: Page): boolean {
@@ -450,8 +591,8 @@ export class Browser extends EventEmitter {
     });
   }
 
-  #toPage({ id, x, y }: TouchPoint) {
-    const scale = this.#desktop && this.#viewport ? DESKTOP_WIDTH / this.#viewport.width : 1;
+  #toPage({ desktop }: Page, { id, x, y }: TouchPoint) {
+    const scale = desktop && this.#viewport ? DESKTOP_WIDTH / this.#viewport.width : 1;
     return { id, x: x * scale, y: y * scale };
   }
 
@@ -470,6 +611,7 @@ export class Browser extends EventEmitter {
 
   #activate(id: string): void {
     if (this.#activeId === id || !this.#pages.has(id)) return;
+    this.releaseTouch();
     if (this.#screencast) void this.#activeSend("Page.stopScreencast");
     this.#activeId = id;
     this.#message({ type: "focus", field: null });
@@ -477,19 +619,29 @@ export class Browser extends EventEmitter {
     void this.#refreshHistory(this.#active!);
     this.emit("capture");
     if (this.#screencast) void this.#startScreencast();
+    this.#asPhone();
+    if (this.prompt) this.#message(this.prompt);
   }
 
   async #closeTab(id: string): Promise<void> {
     // Chrome exits with its last tab.
     if (this.#pages.size === 1) await this.handle({ type: "newTab" });
-    await this.#cdp.send("Target.closeTarget", { targetId: id });
+    const page = this.#pages.get(id);
+    // Lets the page ask about unsaved changes first. A crashed one cannot.
+    if (page && !page.crashed) await this.#cdp.send("Page.close", {}, page.session);
+    else await this.#cdp.send("Target.closeTarget", { targetId: id });
   }
 
+  /** Done once the page in front is. Others follow, as one that is busy would hold up the picture. */
   async #emulateAll(): Promise<void> {
-    await Promise.all([...this.#pages.values()].map((page) => this.#emulate(page.session).catch(() => {})));
+    const enabled = this.#viewport !== null;
+    const pages = [...this.#pages.values()].map((page) => ({ page, done: this.#emulate(page).catch(() => {}) }));
+    for (const [session, page] of this.#owners)
+      if (session !== page.session) void this.#cdp.send("Page.setInterceptFileChooserDialog", { enabled }, session).catch(() => {});
+    await pages.find(({ page }) => page.id === this.#activeId)?.done;
   }
 
-  async #emulate(session: string): Promise<void> {
+  async #emulate({ session, desktop }: Page): Promise<void> {
     const send = (method: string, params: object = {}) => this.#cdp.send(method, params, session);
     const viewport = this.#viewport;
     if (!viewport) {
@@ -503,19 +655,19 @@ export class Browser extends EventEmitter {
       ]);
       return;
     }
-    const scale = this.#desktop ? DESKTOP_WIDTH / viewport.width : 1;
+    const scale = desktop ? DESKTOP_WIDTH / viewport.width : 1;
     await Promise.all([
       send("Emulation.setDeviceMetricsOverride", {
         width: Math.round(viewport.width * scale),
         height: Math.round(viewport.height * scale),
         deviceScaleFactor: viewport.dpr / scale,
-        mobile: !this.#desktop,
+        mobile: !desktop,
       }),
       send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }),
-      send("Emulation.setScrollbarsHidden", { hidden: !this.#desktop }),
+      send("Emulation.setScrollbarsHidden", { hidden: !desktop }),
       // Fields keep their caret and focus while another window is in front on the PC.
       send("Emulation.setFocusEmulationEnabled", { enabled: true }),
-      send("Emulation.setUserAgentOverride", this.#desktop ? { userAgent: "" } : this.#mobileAgent),
+      send("Emulation.setUserAgentOverride", desktop ? { userAgent: "" } : this.#mobileAgent),
       send("Page.setInterceptFileChooserDialog", { enabled: true }),
     ]);
   }
@@ -527,50 +679,116 @@ export class Browser extends EventEmitter {
     const updated = (info: { targetId: string; title: string; url: string }) => {
       const page = this.#pages.get(info.targetId);
       if (!page || (page.title === info.title && page.url === info.url)) return;
+      const moved = page.url !== info.url;
       page.title = info.title;
       page.url = info.url;
       this.#pushState();
-      void this.#refreshHistory(page);
+      if (moved) void this.#refreshHistory(page);
     };
     cdp.on("Target.targetInfoChanged", ({ targetInfo }) => updated(targetInfo));
     // Chrome sends no event when only the title changes.
+    let polling = false;
+    let silence = 0;
     const titles = setInterval(async () => {
-      if (!this.#viewport) return;
+      if (!this.#viewport || polling) return;
+      polling = true;
       const result = await cdp.send("Target.getTargets", { filter: [{ type: "page" }] }).catch(() => null);
+      polling = false;
+      silence = result ? 0 : silence + 1;
+      if (silence === MAX_SILENCE) {
+        console.error("Chrome does not answer any more, so it is started again");
+        this.#process.kill();
+      }
       result?.targetInfos.forEach(updated);
+      void this.#checkPage();
+      if (this.#shown) await this.#refit().catch(() => {}); // Someone at the PC may have resized the window.
     }, TITLE_POLL_MS);
     this.once("exit", () => clearInterval(titles));
     const loading = (value: boolean) => (event: any, session: string) => {
       const page = this.#owners.get(session);
       if (!page || page.session !== session || event.frameId !== page.id || page.loading === value) return;
       page.loading = value;
+      if (value) page.crashed = page.hung = false;
       this.#pushState();
       void this.#refreshHistory(page);
     };
     cdp.on("Page.frameStartedLoading", loading(true));
     cdp.on("Page.frameStoppedLoading", loading(false));
-    cdp.on("Page.frameNavigated", ({ frame }, session: string) => void this.#bindFrame(session, frame.id));
+    cdp.on("Target.targetCrashed", ({ targetId }) => {
+      const page = this.#pages.get(targetId);
+      if (!page) return;
+      page.crashed = true;
+      page.loading = false;
+      this.#drop((prompt) => prompt.page === page);
+      this.#pushState();
+    });
+    cdp.on("Page.frameNavigated", ({ frame }, session: string) => {
+      void this.#bindFrame(session, frame.id);
+      const page = this.#owners.get(session);
+      // The field that asked for files went with its page.
+      if (page?.id !== frame.id) return;
+      page!.location = frame.url + (frame.urlFragment ?? "");
+      page!.moves++;
+      this.#dropFiles(page!);
+    });
+    // A chat site moves between conversations without loading a page, and often keeps the same field.
+    cdp.on("Page.navigatedWithinDocument", ({ frameId, url }, session: string) => {
+      const page = this.#owners.get(session);
+      if (page?.id !== frameId || page!.location === url) return;
+      page!.location = url;
+      page!.moves++;
+      this.#dropFiles(page!);
+    });
     cdp.on("Runtime.bindingCalled", ({ payload, executionContextId }, session: string) => {
-      if (!this.#isActive(session)) return;
       const message = JSON.parse(payload) as ServerMessage;
+      if (message.type === "picker" && !this.#viewport) {
+        // Someone at the PC, with no phone to show it on.
+        const expression = `kagamiruOpen(${message.picker.id})`;
+        void cdp.send("Runtime.evaluate", { expression, contextId: executionContextId, userGesture: true }, session).catch(() => {});
+        return;
+      }
+      if (!this.#isActive(session)) return;
       if (message.type === "picker") this.#picker = { session, contextId: executionContextId };
       this.#message(message);
     });
     cdp.on("Page.javascriptDialogOpening", ({ type, message, defaultPrompt }, session: string) => {
-      if (!this.#viewport) return;
+      this.#ask({ session, message: { type: "dialog", id: randomUUID(), kind: type, message, defaultText: defaultPrompt ?? "" } });
+    });
+    cdp.on("Page.javascriptDialogClosed", (_event, session: string) =>
+      this.#drop((prompt) => prompt.session === session && prompt.message.type === "dialog"),
+    );
+    // "Sign in with Google" and others can use Chrome's own account box. It is not part of the page, so not in the picture.
+    cdp.on("FedCm.dialogShown", ({ dialogId, dialogType, accounts, title, subtitle }, session: string) => {
+      if (dialogType === "AutoReauthn") return; // Only says who is being signed in.
+      console.log(`Sign-in box: ${dialogType}, ${accounts.length} account(s)`);
+      const account = ({ name, email, loginState }: any) => ({ name, email, isNew: loginState === "SignUp" });
+      const signIn = {
+        id: dialogId,
+        title: [title, subtitle].filter(Boolean).join(" "),
+        accounts: dialogType === "AccountChooser" ? accounts.map(account) : [],
+      };
+      this.#ask({ session, dialogType, message: { type: "signIn", signIn } });
+    });
+    cdp.on("FedCm.dialogClosed", ({ dialogId }) => this.#answered(dialogId));
+    cdp.on("Page.fileChooserOpened", async ({ mode, backendNodeId }, session: string) => {
       const page = this.#owners.get(session);
-      if (page) this.#activate(page.id);
-      this.#dialogSession = session;
-      this.#message({ type: "dialog", kind: type, message, defaultText: defaultPrompt ?? "" });
-    });
-    cdp.on("Page.javascriptDialogClosed", () => {
-      this.#dialogSession = null;
-      this.#message({ type: "dialogClosed" });
-    });
-    cdp.on("Page.fileChooserOpened", ({ mode, backendNodeId }, session: string) => {
-      if (!this.#isActive(session) || !backendNodeId) return;
-      this.#fileInput = { session, backendNodeId };
-      this.#message({ type: "file", multiple: mode === "selectMultiple" });
+      if (!page || !this.#isActive(session) || !backendNodeId) return;
+      const { moves } = page;
+      const [described, resolved, address] = await Promise.all([
+        cdp.send("DOM.describeNode", { backendNodeId }, session).catch(() => null),
+        cdp.send("DOM.resolveNode", { backendNodeId }, session).catch(() => null),
+        this.#addressOf(page).catch(() => ""),
+      ]);
+      if (!resolved) return;
+      const input = resolved.object.objectId;
+      if (page.moves !== moves) return void cdp.send("Runtime.releaseObject", { objectId: input }, session).catch(() => {});
+      const attributes: string[] = described?.node.attributes ?? [];
+      const at = attributes.findIndex((name, index) => index % 2 === 0 && name === "accept");
+      const accept = at === -1 ? "" : (attributes[at + 1] ?? "");
+      // Each request replaces the last, and has an id of its own, so files meant for that one cannot end up here.
+      this.#dropFiles(page);
+      // The server fills in the turn.
+      this.#ask({ session, input, address, message: { type: "file", id: randomUUID(), multiple: mode === "selectMultiple", accept, turn: 0 } });
     });
     cdp.on("Browser.downloadWillBegin", ({ guid, suggestedFilename }) => {
       this.#downloads.add(guid);
@@ -604,16 +822,22 @@ export class Browser extends EventEmitter {
       session: sessionId,
       title: targetInfo.title,
       url: targetInfo.url,
+      location: targetInfo.url,
+      moves: 0,
       loading: false,
       openerId: targetInfo.openerId,
       back: false,
       forward: false,
+      desktop: this.#pages.get(targetInfo.openerId)?.desktop ?? false,
+      crashed: false,
+      hung: false,
     };
     this.#owners.set(sessionId, page);
     if (isPage) this.#pages.set(page.id, page);
     // Queued on the pipe in order, so all of it applies before the page runs.
     const ready = Promise.allSettled([
       send("Page.enable"),
+      send("FedCm.enable"),
       send("Page.addScriptToEvaluateOnNewDocument", { source: PAGE_SCRIPT, worldName: WORLD, runImmediately: true }),
       send("Target.setAutoAttach", {
         autoAttach: true,
@@ -621,7 +845,9 @@ export class Browser extends EventEmitter {
         flatten: true,
         filter: [{ type: "iframe" }],
       }),
-      ...(isPage && this.#viewport ? [this.#emulate(sessionId)] : []),
+      send("Page.addScriptToEvaluateOnNewDocument", { source: NO_FILE_PICKERS, runImmediately: true }),
+      ...(isPage && this.#viewport ? [this.#emulate(page)] : []),
+      ...(isPage ? [] : [send("Page.setInterceptFileChooserDialog", { enabled: this.#viewport !== null })]),
       send("Runtime.runIfWaitingForDebugger"),
     ]);
     if (isPage) {
@@ -653,7 +879,50 @@ export class Browser extends EventEmitter {
     }
   }
 
+  /** A page that is stuck in its own script still has a picture, so nothing else would tell. */
+  async #checkPage(): Promise<void> {
+    const page = this.#active;
+    // One that shows a dialog waits for its answer, rightly.
+    const asking = [...this.#prompts.values()].some(({ message }) => message.type === "dialog");
+    if (!page || page.crashed || asking || this.#checking) return;
+    this.#checking = true;
+    const answers = () => this.#cdp.send("Runtime.evaluate", { expression: "1" }, page.session, PAGE_CHECK_MS).then(() => true, () => false);
+    const hung = !(await answers()) && !(await answers());
+    this.#checking = false;
+    const askedMeanwhile = [...this.#prompts.values()].some(({ message }) => message.type === "dialog");
+    if (page.hung === hung || (hung && askedMeanwhile) || !this.#pages.has(page.id)) return;
+    page.hung = hung;
+    this.#pushState();
+  }
+
+  #ask(prompt: Omit<Prompt, "page">): void {
+    const { message } = prompt;
+    const page = this.#owners.get(prompt.session);
+    this.#prompts.set(message.type === "signIn" ? message.signIn.id : message.id, { ...prompt, page });
+    // Switching to its tab sends the question too.
+    if (page && this.#viewport && page.id !== this.#activeId) this.#activate(page.id);
+    else this.#message(message);
+  }
+
+  #answered(id: string): void {
+    const prompt = this.#prompts.get(id);
+    if (!prompt) return;
+    this.#prompts.delete(id);
+    if (prompt.input) void this.#cdp.send("Runtime.releaseObject", { objectId: prompt.input }, prompt.session).catch(() => {});
+    this.#message({ type: "promptClosed", id });
+    if (this.prompt) this.#message(this.prompt);
+  }
+
+  #dropFiles(page: Page): void {
+    this.#drop((prompt) => prompt.page === page && prompt.message.type === "file");
+  }
+
+  #drop(matches: (prompt: Prompt) => boolean): void {
+    for (const [id, prompt] of [...this.#prompts]) if (matches(prompt)) this.#answered(id);
+  }
+
   #detached(session: string): void {
+    this.#drop((prompt) => prompt.session === session);
     const page = this.#owners.get(session);
     this.#owners.delete(session);
     if (!page || page.session !== session) return;

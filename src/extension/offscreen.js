@@ -1,10 +1,18 @@
 const params = new URLSearchParams(location.hash.slice(1));
-const socket = new WebSocket(`ws://127.0.0.1:${params.get("port")}/capture?secret=${params.get("secret")}`);
-const send = (message) => socket.send(JSON.stringify(message));
+let socket;
+const send = (message) => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
 
 const MAX_BITRATE = 20_000_000;
 const CAPTURE_ATTEMPTS = 8;
+const PACE_MS = 250;
+/** Each change makes the encoder start over, so not between two swipes. */
+const SETTLE_MS = 1_200;
+/** Below this many bits per second, sharp pictures of a page that scrolls would come too seldom. */
+const SLOW_LINK = 4_000_000;
 let peer = null;
+let peerId = 0;
+/** Whether the phone still waits for a new connection. Outlives a start that another one overtakes. */
+let restart = false;
 let stream = null;
 let generation = 0;
 let queue = Promise.resolve();
@@ -15,7 +23,7 @@ const stopStream = () => {
 };
 
 function stop() {
-  generation++;
+  restart = false;
   stopStream();
   peer?.close();
   peer = null;
@@ -31,8 +39,9 @@ async function capture({ targetId, width, height }) {
   });
 }
 
-async function start(command) {
-  const mine = ++generation;
+async function start(command, mine) {
+  restart ||= command.restart;
+  if (mine !== generation) return;
   // A tab can be captured only once, so the old capture ends before the new one starts.
   stopStream();
   let next;
@@ -41,6 +50,7 @@ async function start(command) {
     try {
       next = await capture(command);
     } catch (error) {
+      if (mine !== generation) return;
       if (attempt === CAPTURE_ATTEMPTS) throw error;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
@@ -52,7 +62,10 @@ async function start(command) {
   // Keeps sharpening a page after it stops moving. "motion" leaves it smeared until the next change.
   video.contentHint = "detail";
 
-  if (peer && !command.restart) {
+  // Chrome ended it, rather than stopStream. Unless the server moves on to another tab meanwhile, take it up again.
+  video.onended = () => setTimeout(() => stream === next && run({ ...command, restart: false }), 500);
+
+  if (peer && !restart) {
     for (const transceiver of peer.getTransceivers())
       await transceiver.sender.replaceTrack(transceiver.receiver.track.kind === "video" ? video : audio);
     return;
@@ -60,8 +73,9 @@ async function start(command) {
 
   peer?.close();
   const current = (peer = new RTCPeerConnection());
+  const id = ++peerId;
   current.onicecandidate = ({ candidate }) =>
-    candidate && send({ type: "signal", signal: { candidate: candidate.toJSON() } });
+    candidate && send({ type: "signal", peer: id, signal: { candidate: candidate.toJSON() } });
   const sender = current.addTransceiver(video, { direction: "sendonly", streams: [stream] });
   current.addTransceiver(audio, { direction: "sendonly", streams: [stream] });
   // Phones decode H.264 in hardware; VP8 stays as the backup.
@@ -72,18 +86,44 @@ async function start(command) {
   parameters.degradationPreference = "maintain-resolution";
   parameters.encodings[0].maxBitrate = MAX_BITRATE;
   await sender.sender.setParameters(parameters);
+  pace(current, sender.sender);
   await current.setLocalDescription();
-  send({ type: "signal", signal: { description: current.localDescription.toJSON() } });
+  restart = false;
+  send({ type: "signal", peer: id, signal: { description: current.localDescription.toJSON() } });
 }
 
-async function signal({ description, candidate }) {
-  if (!peer) return;
+/** On a slow link a page that moves becomes softer rather than jerky, and sharp again once it stops. */
+function pace(current, sender) {
+  let frames = 0;
+  let quick = false;
+  let movedAt = 0;
+  const timer = setInterval(async () => {
+    if (current !== peer) return clearInterval(timer);
+    let slow = false;
+    for (const report of (await sender.getStats()).values()) {
+      if (report.type === "media-source") {
+        if (report.frames - frames >= 3) movedAt = Date.now();
+        frames = report.frames;
+      } else if (report.type === "outbound-rtp") slow = report.targetBitrate < SLOW_LINK;
+    }
+    // Once quick it stays so until the page stops, even if the link seems to have room.
+    const moving = Date.now() - movedAt < SETTLE_MS;
+    if (quick === (moving && (slow || quick)) || !sender.track) return;
+    quick = !quick;
+    sender.track.contentHint = quick ? "motion" : "detail";
+    const parameters = sender.getParameters();
+    parameters.degradationPreference = quick ? "balanced" : "maintain-resolution";
+    await sender.setParameters(parameters).catch(() => {});
+  }, PACE_MS);
+}
+
+async function signal(id, { description, candidate }) {
+  if (!peer || id !== peerId) return;
   if (description) {
     // Start sharp instead of ramping up from WebRTC's 300 kbit/s default.
     const sdp = description.sdp.replace(/^a=fmtp:(\d+) (?!apt=)(.*level-asymmetry.*)$/gm, "$&;x-google-start-bitrate=6000");
     await peer.setRemoteDescription({ type: description.type, sdp });
   } else if (candidate) {
-    // A candidate from an older connection is no longer usable, and harmless.
     await peer.addIceCandidate(candidate).catch(() => {});
   }
 }
@@ -91,15 +131,25 @@ async function signal({ description, candidate }) {
 const handlers = {
   start,
   stop,
-  signal: (command) => signal(command.signal),
+  signal: (command) => signal(command.peer, command.signal),
   audible: async () => send({ type: "audible", ...(await chrome.runtime.sendMessage({ audible: true })) }),
   activate: ({ targetId }) => chrome.runtime.sendMessage({ targetId, capture: false }),
 };
 
-socket.onmessage = ({ data }) => {
-  const command = JSON.parse(data);
+function run(command) {
+  // Counted on arrival, so that a start for a tab that has closed stops trying, and the next one gets its turn.
+  const mine = command.type === "start" || command.type === "stop" ? ++generation : generation;
   queue = queue
-    .then(() => handlers[command.type](command))
-    .catch((error) => send({ type: "error", message: String(error?.message ?? error) }));
-};
-socket.onclose = stop;
+    .then(() => handlers[command.type](command, mine))
+    .catch((error) => mine === generation && send({ type: "error", message: String(error?.message ?? error), noVideo: command.type === "start" }));
+}
+
+function connect() {
+  socket = new WebSocket(`ws://127.0.0.1:${params.get("port")}/capture?secret=${params.get("secret")}`);
+  socket.onmessage = ({ data }) => run(JSON.parse(data));
+  socket.onclose = () => {
+    run({ type: "stop" });
+    setTimeout(connect, 1_000);
+  };
+}
+connect();

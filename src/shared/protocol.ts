@@ -15,6 +15,8 @@ export type BrowserState = {
   canGoBack: boolean;
   canGoForward: boolean;
   desktop: boolean;
+  /** The page in front has crashed or hangs, and needs to be loaded again. */
+  crashed: boolean;
 };
 
 export type Field = { kind: "text" | "password"; inputMode: string; enterKeyHint: string };
@@ -27,26 +29,45 @@ export type Picker = {
   options: { label: string; group: string; selected: boolean; disabled: boolean }[];
 };
 
+/** Chrome's own "Sign in with…" box. `accounts` is empty when it only asks to go on. */
+export type SignIn = { id: string; title: string; accounts: { name: string; email: string; isNew: boolean }[] };
+
 export type ContextTarget = { link: string; image: string; selection: string };
 
 export type ServerMessage =
+  /** Sent first: the phone app being served now. An open one that is older reloads. */
+  | { type: "app"; script: string }
   | { type: "state"; state: BrowserState }
-  | { type: "signal"; signal: Signal }
+  /** `peer` numbers the WebRTC connection, so that nothing of an earlier one is taken for the current. */
+  | { type: "signal"; peer: number; signal: Signal }
   | { type: "focus"; field: Field | null }
   | { type: "picker"; picker: Picker }
   | { type: "context"; target: ContextTarget }
-  | { type: "dialog"; kind: string; message: string; defaultText: string }
-  | { type: "dialogClosed" }
-  | { type: "file"; multiple: boolean }
+  /** These three wait for an answer, and come again with the same id when a phone reconnects. */
+  | { type: "dialog"; id: string; kind: string; message: string; defaultText: string }
+  | { type: "signIn"; signIn: SignIn }
+  /** `turn` counts phone connections, so that an answer from an earlier one cannot replace a later one. */
+  | { type: "file"; id: string; multiple: boolean; accept: string; turn: number }
+  /** Answered, or no longer asked. */
+  | { type: "promptClosed"; id: string }
   | { type: "toast"; text: string }
+  /** This page cannot be sent as video. Ask for pictures instead. */
+  | { type: "noVideo" }
+  | { type: "pong" }
   | { type: "replaced" }
   | { type: "closed" };
 
 export type ClientMessage =
+  /** Answered with a pong at once, even while Chrome is still starting. */
+  | { type: "ping" }
+  /** A JPEG picture has arrived. Only then is the next one sent. */
+  | { type: "frame" }
   | { type: "viewport"; viewport: Viewport }
   | { type: "visible"; visible: boolean }
   | { type: "stream"; transport: "webrtc" | "jpeg" }
-  | { type: "signal"; signal: Signal }
+  /** Video has arrived. Until then pictures go on, if they were on. */
+  | { type: "video" }
+  | { type: "signal"; peer: number; signal: Signal }
   | { type: "touch"; phase: "touchStart" | "touchMove" | "touchEnd" | "touchCancel"; points: TouchPoint[] }
   | { type: "text"; text: string }
   | { type: "key"; key: "Enter" | "Backspace" | "Tab" | "Escape"; count?: number }
@@ -59,8 +80,10 @@ export type ClientMessage =
   | { type: "closeTab"; id: string }
   | { type: "desktop"; on: boolean }
   | { type: "pick"; id: number; value: string; indexes: number[] }
-  | { type: "dialogReply"; accept: boolean; text?: string }
-  | { type: "fileCancel" };
+  | { type: "dialogReply"; id: string; accept: boolean; text?: string }
+  /** `account` is an index, or null to go on without one. Leave `accept` false to dismiss. */
+  | { type: "signInReply"; id: string; accept: boolean; account: number | null }
+  | { type: "fileCancel"; id: string };
 
 /** Messages between the server and the capture extension, over /capture. */
 export type CaptureCommand =
@@ -68,8 +91,9 @@ export type CaptureCommand =
   | { type: "activate"; targetId: string }
   | { type: "stop" }
   | { type: "audible" }
-  | { type: "signal"; signal: Signal };
+  | { type: "signal"; peer: number; signal: Signal };
 export type CaptureEvent =
-  | { type: "signal"; signal: Signal }
+  | { type: "signal"; peer: number; signal: Signal }
   | { type: "audible"; audible: boolean }
-  | { type: "error"; message: string };
+  /** `noVideo` when the active tab could not be captured. */
+  | { type: "error"; message: string; noVideo: boolean };

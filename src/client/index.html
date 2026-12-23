@@ -22,6 +22,12 @@
       </form>
     </main>
 
+    <main id="offline" hidden>
+      <img src="/icon.svg" alt="" width="88" height="88" />
+      <h1>Cannot reach your PC</h1>
+      <p>Check that Tailscale is on, here and there. Still trying…</p>
+    </main>
+
     <div id="browser" hidden>
       <div id="stage">
         <video id="video" autoplay playsinline muted></video>
@@ -29,6 +35,10 @@
         <section id="start" hidden>
           <img src="/icon.svg" alt="" width="72" height="72" />
           <p>Search or enter an address below</p>
+        </section>
+        <section id="crashed" hidden>
+          <p>This page has stopped working</p>
+          <button>Load it again</button>
         </section>
         <div id="status" role="status"><span></span><button hidden></button></div>
       </div>

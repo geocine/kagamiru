@@ -73,6 +73,30 @@ export async function installTask(): Promise<void> {
   }
 }
 
+const SHORTCUTS = [
+  { name: APP_NAME, command: "open", about: "Show the browser your phone is using" },
+  { name: `Hide ${APP_NAME}`, command: "hide", about: "Put the browser away. Your phone goes on." },
+];
+
+/** Start menu entries, to step in on the PC without a terminal. */
+export async function addShortcuts(): Promise<void> {
+  const text = (value: string) => `'${value.replace(/'/g, "''")}'`;
+  const lines = SHORTCUTS.map(({ name, command, about }) => {
+    const target = `--headless "${process.execPath}" "${join(import.meta.dirname, "cli.ts")}" ${command}`;
+    return `$s = $shell.CreateShortcut((Join-Path $menu ${text(`${name}.lnk`)})); $s.TargetPath = ${text(join(system32, "conhost.exe"))}
+$s.Arguments = ${text(target)}; $s.WorkingDirectory = ${text(PROJECT_ROOT)}; $s.Description = ${text(about)}
+$s.IconLocation = ${text(join(PROJECT_ROOT, "docs", "logo.ico"))}; $s.Save()`;
+  });
+  await powershell(`$ErrorActionPreference = 'Stop'; $menu = [Environment]::GetFolderPath('Programs')
+$shell = New-Object -ComObject WScript.Shell\n${lines.join("\n")}`);
+}
+
+export const removeShortcuts = () =>
+  powershell(SHORTCUTS.map(({ name }) => `Remove-Item -ErrorAction Ignore (Join-Path ([Environment]::GetFolderPath('Programs')) '${name}.lnk')`).join("\n"));
+
+export const powershell = (script: string) =>
+  run("powershell.exe", ["-NoProfile", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { windowsHide: true });
+
 export const startTask = () => schtasks("/Run", "/TN", APP_NAME);
 export const removeTask = () => schtasks("/Delete", "/TN", APP_NAME, "/F");
 export const isTaskInstalled = () => schtasks("/Query", "/TN", APP_NAME).then(() => true, () => false);

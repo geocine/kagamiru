@@ -5,18 +5,67 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
+import { Cdp } from "../src/server/cdp.ts";
 import { startServer, type RunningServer } from "../src/server/server.ts";
 import type { ClientMessage, ServerMessage } from "../src/shared/protocol.ts";
 
+/** What a site such as Google answers when Chrome shows its "Sign in with…" box. */
+const signInProvider = (path: string): object | undefined =>
+  ({
+    "/.well-known/web-identity": { provider_urls: [`http://${siteUrl}/idp.json`] },
+    "/idp.json": { accounts_endpoint: "/accounts", id_assertion_endpoint: "/token", login_url: "/second" },
+    "/accounts": {
+      accounts: ["ann", "ben"].map((id) => ({ id, name: id.toUpperCase(), email: `${id}@example.com`, approved_clients: ["1"] })),
+    },
+    "/token": { token: "ben" },
+  })[path];
+
 const stateDir = mkdtempSync(join(tmpdir(), "kagamiru-e2e-"));
+const agents: string[] = [];
+let posts = 0;
 const site = createServer((request, response) => {
+  if (request.url === "/second") agents.push(request.headers["user-agent"] ?? "");
+  if (request.method === "POST" && request.url === "/paid") posts++;
+  const provider = signInProvider(request.url ?? "");
+  if (provider) {
+    response.setHeader("Content-Type", "application/json");
+    response.setHeader("Access-Control-Allow-Origin", request.headers.origin ?? "*");
+    response.setHeader("Access-Control-Allow-Credentials", "true");
+    return void response.end(JSON.stringify(provider));
+  }
   response.setHeader("Content-Type", "text/html");
   const pages: Record<string, string> = {
     "/second": "<title>Second</title>",
+    "/remember": `<title>Set</title><script>document.cookie = "kept=1; max-age=9999"; document.cookie = "session=1"</script>`,
+    "/account": `<title>Account</title><script>document.title = document.cookie.split("; ").sort().join()</script>`,
+    "/login": `<title>Login</title><script>
+      navigator.credentials.get({ identity: { providers: [{ configURL: "http://localhost:" + location.port + "/idp.json", clientId: "1", nonce: "1" }] } })
+        .then(({ token }) => (document.title = "Signed in as " + token), (error) => (document.title = "Refused: " + error.name));
+    </script>`,
+    "/form": `<title>Form</title><form method="post" action="/paid"><button style="width: 90%; height: 200px">Pay</button></form>`,
+    "/paid": "<title>Paid</title>",
+    "/draft": `<title>Draft</title><body onclick="document.title = 'Dirty'"><p style="height: 400px">Text</p><script>onbeforeunload = (event) => event.preventDefault()</script>`,
+    "/late": `<title>Late</title><body onclick="setTimeout(() => (document.title = 'Said ' + confirm('Late?')), 500)"><p style="height: 400px">Text</p>`,
+    "/pictures": `<title>Pictures</title><style>* { margin: 0 } input, iframe { display: block; width: 100%; height: 200px; border: 0 }</style>
+      <input type="file" accept="image/*" multiple onchange="document.title = 'Got ' + [...files].map((file) => file.name + file.size)" />
+      <iframe src="http://127.0.0.1:${siteUrl.split(":")[1]}/framed-picture"></iframe>
+      <script>onmessage = ({ data }) => (document.title = data); if (window.showOpenFilePicker) document.title = "Would open a window on the PC";</script>`,
+    "/chat": `<title>Chat</title><body><button style="width: 100%; height: 100px">Attach</button><script>
+      document.querySelector("button").onclick = () => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.onchange = () => (document.title = "Chat got " + input.files[0].name);
+        input.oncancel = () => (document.title = "Chat got nothing");
+        input.click();
+      };
+      onkeydown = () => { for (const end = Date.now() + 400; Date.now() < end; ); history.pushState(null, "", "/chat/second"); document.title = "Second chat"; };</script>`,
+    "/busy": `<title>Busy</title><body onclick="for (;;);"><p style="height: 400px">Text</p>`,
+    "/framed-picture": `<style>* { margin: 0 } input { display: block; width: 100%; height: 200px }</style>
+      <input type="file" accept=".png" onchange="parent.postMessage('Framed ' + files[0].name, '*')" />`,
     "/frame": `<input type="email" style="width: 90%; height: 50px" />`,
   };
-  const html = pages[request.url ?? ""] ?? readFileSync(join(import.meta.dirname, "fixture.html"), "utf8");
+  const html = pages[(request.url ?? "").split("?")[0]!] ?? readFileSync(join(import.meta.dirname, "fixture.html"), "utf8");
   // From another site, so Chrome gives the frame its own process, as it does for embedded sign-in forms.
   response.end(html.replace('src="/frame"', `src="http://127.0.0.1:${siteUrl.split(":")[1]}/frame"`));
 });
@@ -29,9 +78,28 @@ let seen: ServerMessage[] = [];
 
 const IDLE_MS = 1_000;
 
+// To reach what only goes wrong by accident: a lost capture page, a crashed tab.
+let captureSocket: WebSocket | undefined;
+const { handleUpgrade } = WebSocketServer.prototype;
+WebSocketServer.prototype.handleUpgrade = function (request, socket, head, done) {
+  handleUpgrade.call(this, request, socket, head, (ws, req) => {
+    if (request.url?.startsWith("/capture")) captureSocket = ws;
+    done(ws, req);
+  });
+};
+let cdp: Cdp;
+/** Session of the page last touched. */
+let tapped = "";
+const cdpSend = Cdp.prototype.send;
+Cdp.prototype.send = function (...args) {
+  cdp = this;
+  if (args[0] === "Input.dispatchTouchEvent") tapped = args[2]!;
+  return cdpSend.apply(this, args) as Promise<any>;
+};
+
 const send = (message: ClientMessage) => phone.send(JSON.stringify(message));
-async function until<T>(what: string, check: () => T | undefined | false | Promise<T | undefined | false>): Promise<T> {
-  for (const end = Date.now() + 10_000; Date.now() < end; ) {
+async function until<T>(what: string, check: () => T | undefined | false | Promise<T | undefined | false>, ms = 10_000): Promise<T> {
+  for (const end = Date.now() + ms; Date.now() < end; ) {
     const value = await check();
     if (value) return value;
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -60,15 +128,17 @@ const refused = (headers: Record<string, string>) =>
   });
 
 let cookie = "";
-async function connect(): Promise<void> {
+let confirming = true;
+async function connect(transport: "jpeg" | "webrtc" = "jpeg"): Promise<void> {
   seen = [];
-  phone = new WebSocket(`${origin.replace("http", "ws")}/ws`, { headers: { origin, cookie } });
+  const socket = (phone = new WebSocket(`${origin.replace("http", "ws")}/ws?width=412&height=760&dpr=2`, { headers: { origin, cookie } }));
   phone.on("message", (data, binary) => {
     if (binary) frames++;
     else seen.push(JSON.parse(String(data)));
+    if (binary && confirming) socket.send(JSON.stringify({ type: "frame" }));
   });
   await next("state");
-  send({ type: "stream", transport: "jpeg" });
+  send({ type: "stream", transport });
   send({ type: "viewport", viewport: { width: 412, height: 760, dpr: 2 } });
 }
 before(async () => {
@@ -111,37 +181,187 @@ test("a dropdown opens on the phone and the choice reaches the page", async () =
 
 test("page dialogs are answered from the phone", async () => {
   tap(204);
-  assert.equal((await next("dialog")).message, "Really?");
-  send({ type: "dialogReply", accept: true });
-  await next("dialogClosed");
+  const { id, message } = await next("dialog");
+  assert.equal(message, "Really?");
+  send({ type: "dialogReply", id, accept: true });
+  assert.equal((await next("promptClosed")).id, id);
 });
 
-test("a file goes from the phone to the page", async () => {
-  tap(253);
-  await next("file");
-  const response = await fetch(`${origin}/api/upload?name=${encodeURIComponent("..\\..\\a:b.txt")}&last=1`, {
+test("Chrome's own sign-in box is answered from the phone, also after reconnecting", async () => {
+  const login = async () => {
+    seen = [];
+    send({ type: "navigate", input: `http://${siteUrl}/login` });
+    return (await next("signIn")).signIn;
+  };
+  await login();
+  phone.terminate();
+  await connect();
+  const { id, accounts } = (await next("signIn")).signIn;
+  assert.deepEqual(accounts.map(({ email }) => email), ["ann@example.com", "ben@example.com"]);
+  send({ type: "signInReply", id, accept: true, account: 1 });
+  await titled("Signed in as ben");
+  send({ type: "signInReply", id: (await login()).id, accept: false, account: null });
+  await until("refusal", () => activeTab()?.title.startsWith("Refused"));
+  send({ type: "navigate", input: siteUrl });
+  await titled("Fixture");
+});
+
+const upload = (id: string, index: number, name: string, last = false, choice = "1", turn = 1) =>
+  fetch(`${origin}/api/upload?${new URLSearchParams({ id, choice, turn: String(turn), index: String(index), name, ...(last ? { last: "1" } : {}) })}`, {
     method: "POST",
     headers: { origin, cookie },
     body: "hello",
-  });
-  assert.equal(response.status, 200);
-  assert.equal(server.browser!.expectsFiles, false);
+  }).then(({ status }) => status);
+const go = async (path: string, title: string) => {
+  send({ type: "navigate", input: `http://${siteUrl}${path}` });
+  await titled(title);
+};
+
+test("pictures go from the phone to the page, whatever the connection does meanwhile", async () => {
+  await go("/pictures", "Pictures");
+  tap(100);
+  const { id, accept, multiple } = await next("file");
+  assert.deepEqual([accept, multiple], ["image/*", true]);
+  assert.equal(await upload(id, 0, "..\\..\\a:b.png"), 200);
+  phone.terminate();
+  await connect();
+  assert.equal((await next("file")).id, id, "asked again, as the same request");
+  assert.equal(await upload(id, 2, "c.png"), 409, "one is missing");
+  assert.equal(await upload(id, 1, "c.png"), 200);
+  assert.equal(await upload(id, 1, "c.png", true), 200, "sent again, as the answer got lost");
+  await titled("Got a_b.png5,c.png5");
+  assert.equal(await upload(id, 1, "c.png", true), 200);
 });
 
-test("a file from a cancelled request is not sent to the next one", async () => {
-  const upload = (name: string, last = "") =>
-    fetch(`${origin}/api/upload?name=${name}${last}`, { method: "POST", headers: { origin, cookie }, body: name });
-  tap(253);
-  await next("file");
-  assert.equal((await upload("private.txt")).status, 200);
-  send({ type: "fileCancel" });
-  await until("the cancel", () => !server.browser!.expectsFiles);
-  tap(253);
-  await next("file");
-  assert.equal((await upload("wanted.txt", "&last=1")).status, 200);
-  await titled("Files: wanted.txt");
-  send({ type: "navigate", input: siteUrl });
-  await titled("Fixture");
+test("a picture reaches a field inside another site's frame", async () => {
+  tap(300);
+  const { id, accept } = await next("file");
+  assert.equal(accept, ".png");
+  assert.equal(await upload(id, 0, "d.png", true), 200);
+  await titled("Framed d.png");
+});
+
+test("files for a request that is over go nowhere", async () => {
+  tap(100);
+  const { id } = await next("file");
+  assert.equal(await upload(id, 0, "private.txt"), 200);
+  send({ type: "fileCancel", id });
+  await next("promptClosed");
+  tap(100);
+  const second = await next("file");
+  assert.equal(await upload(id, 1, "late.txt", true), 409);
+  assert.equal(await upload(second.id, 0, "wanted.txt", true), 200);
+  await titled("Got wanted.txt5");
+  tap(100);
+  const third = await next("file");
+  await go("", "Fixture");
+  assert.equal(await upload(third.id, 0, "x.txt", true), 409, "the page is gone");
+});
+
+test("two selections for one request are never mixed", async () => {
+  await go("/pictures", "Pictures");
+  tap(100);
+  const { id } = await next("file");
+  assert.equal(await upload(id, 0, "a1.png", false, "A"), 200);
+  assert.equal(await upload(id, 0, "b1.png", false, "B", 2), 200);
+  assert.equal(await upload(id, 1, "a2.png", true, "A"), 409);
+  assert.equal(await upload(id, 0, "a1.png", false, "A"), 409);
+  assert.equal(await upload(id, 0, "c1.png", false, "C"), 409, "from before B, though it comes later");
+  assert.equal(await upload(id, 1, "b2.png", true, "B", 2), 200);
+  await titled("Got b1.png5,b2.png5");
+});
+
+test("a field the page never displayed gets its file, or hears that there is none", async () => {
+  await go("/chat", "Chat");
+  tap(50);
+  const { id } = await next("file");
+  await cdp.send("HeapProfiler.collectGarbage", {}, tapped);
+  assert.equal(await upload(id, 0, "menu.png", true), 200);
+  await titled("Chat got menu.png");
+  tap(50);
+  send({ type: "fileCancel", id: (await next("file")).id });
+  await titled("Chat got nothing");
+});
+
+test("a file does not follow into another conversation", async () => {
+  tap(50);
+  const { id } = await next("file");
+  assert.equal(await upload(id, 0, "first.png"), 200);
+  // Still busy with the move when the last file comes, so Chrome has not told of it yet.
+  send({ type: "key", key: "Escape" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await upload(id, 1, "private.png", true), 409);
+  await titled("Second chat");
+});
+
+test("a page stuck in its own script says so, and can be loaded again", async () => {
+  await go("/busy", "Busy");
+  tap(200);
+  await until("the check", () => server.browser!.state.crashed, 25_000);
+  const before = frames;
+  send({ type: "reload" });
+  await until("a picture again", () => !server.browser!.state.crashed && frames > before);
+  await go("", "Fixture");
+});
+
+test("a question asked while no phone was there is waiting for the next one", async () => {
+  await go("/late", "Late");
+  tap(200);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  phone.terminate();
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  await connect();
+  send({ type: "dialogReply", id: (await next("dialog")).id, accept: true });
+  await titled("Said true");
+});
+
+test("closing a tab asks about unsaved changes", async () => {
+  await go("/draft", "Draft");
+  tap(200);
+  await titled("Dirty");
+  send({ type: "closeTab", id: activeTab()!.id });
+  const { id, kind } = await next("dialog");
+  assert.equal(kind, "beforeunload");
+  send({ type: "dialogReply", id, accept: false });
+  await next("promptClosed");
+  assert.equal(activeTab()?.title, "Dirty");
+  send({ type: "closeTab", id: activeTab()!.id });
+  send({ type: "dialogReply", id: (await next("dialog")).id, accept: true });
+  await until("the blank tab", () => server.browser!.state.tabs.length === 1 && activeTab()?.url === "about:blank");
+  await go("", "Fixture");
+});
+
+test("a finger that was down when the phone left does not swallow the next tap", async () => {
+  send({ type: "touch", phase: "touchStart", points: [{ id: 0, x: 300, y: 600 }] });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  phone.terminate();
+  await connect();
+  tap(146);
+  send({ type: "pick", id: (await next("picker")).picker.id, value: "", indexes: [0] });
+});
+
+test("a crashed page says so, and can be loaded again", async () => {
+  void cdp.send("Page.crash", {}, tapped).catch(() => {});
+  await until("the crash", () => server.browser!.state.crashed);
+  const before = frames;
+  send({ type: "reload" });
+  await until("a picture again", () => !server.browser!.state.crashed && frames > before + 1);
+});
+
+test("a phone that is behind on pictures gets no more of them until it has caught up", async () => {
+  confirming = false;
+  const before = frames;
+  for (let step = 0; step < 40; step++) {
+    send({ type: "touch", phase: step ? "touchMove" : "touchStart", points: [{ id: 0, x: 200, y: 700 - step * 12 }] });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  send({ type: "touch", phase: "touchEnd", points: [] });
+  confirming = true;
+  assert.ok(frames - before <= 4, `${frames - before} pictures were sent`);
+  assert.ok(frames > before);
+  phone.terminate();
+  await connect();
+  await go("", "Fixture");
 });
 
 test("tapping a field asks for the keyboard", async () => {
@@ -177,9 +397,16 @@ test("desktop site is laid out wide, and pinching zooms into it", async () => {
   }
   send({ type: "touch", phase: "touchEnd", points: [] });
   await titled("Zoomed at 1280");
+  send({ type: "newTab", url: `http://${siteUrl}/second` });
+  await titled("Second");
+  assert.equal(server.browser!.state.desktop, false, "only that tab");
+  send({ type: "closeTab", id: activeTab()!.id });
+  await until("the first tab", () => server.browser!.state.desktop);
 });
 
-test("Chrome sleeps when nobody is using it, and wakes with the same tabs", async () => {
+test("Chrome sleeps when nobody is using it, and wakes with the same tabs and logins", async () => {
+  send({ type: "navigate", input: `http://${siteUrl}/remember` });
+  await titled("Set");
   send({ type: "newTab", url: `http://${siteUrl}/second` });
   await titled("Second");
   send({ type: "newTab", url: `http://${siteUrl}/frame` });
@@ -197,6 +424,52 @@ test("Chrome sleeps when nobody is using it, and wakes with the same tabs", asyn
   await until("the same tabs", () => server.browser!.state.tabs.length === 3);
   assert.deepEqual(urls(), before);
   assert.ok(activeTab()?.url.endsWith("/second"), "the tab in front is in front again");
+  assert.equal(server.browser!.state.desktop, false);
+  // The site is asked for the page a phone gets, though Chrome first asks for these tabs as a PC.
+  await until("a phone's request", () => agents.at(-1)?.includes("Mobile"));
+  send({ type: "navigate", input: `http://${siteUrl}/account` });
+  await titled("kept=1,session=1");
+});
+
+test("a file reaches a page that came back with Chrome", async () => {
+  await go("/pictures?a=%E6%97%A5 b#c", "Pictures");
+  send({ type: "visible", visible: false });
+  await until("sleep", () => server.browser === null);
+  await connect();
+  await until("the page", () => activeTab()?.title === "Pictures" && !server.browser!.state.loading);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  tap(100);
+  const { id } = await next("file");
+  assert.equal(await upload(id, 0, "woken.png", true), 200);
+  await titled("Got woken.png5");
+});
+
+test("a sent form is never sent again by itself", async () => {
+  await go("/form", "Form");
+  tap(100);
+  await titled("Paid");
+  assert.equal(posts, 1);
+  send({ type: "desktop", on: true });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.equal(posts, 1, "nor for the desktop site");
+  send({ type: "visible", visible: false });
+  await until("sleep", () => server.browser === null);
+  await connect();
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.equal(posts, 1, "nor when Chrome wakes");
+});
+
+test("video comes back after the capture page or Chrome is lost", async () => {
+  const offers = () => seen.filter((message) => message.type === "signal" && "description" in message.signal).length;
+  phone.terminate();
+  await connect("webrtc");
+  await until("an offer", () => offers() === 1);
+  captureSocket!.terminate();
+  await until("another offer", () => offers() === 2);
+  process.kill(server.browser!.pid!);
+  await next("closed");
+  await connect("webrtc");
+  await until("an offer from the new Chrome", () => offers() === 1);
 });
 
 test("a size sent before the stream request does not start the picture twice", async () => {

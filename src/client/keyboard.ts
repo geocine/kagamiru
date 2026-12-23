@@ -50,6 +50,7 @@ export class Keyboard {
 
   hide(): void {
     this.#input.blur();
+    this.#reset();
   }
 
   #reset(): void {

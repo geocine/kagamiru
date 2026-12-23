@@ -1,16 +1,16 @@
 import type { BrowserState, ServerMessage, Viewport } from "../shared/protocol.ts";
-import { Connection } from "./connection.ts";
+import { Connection, getSession } from "./connection.ts";
 import { Keyboard } from "./keyboard.ts";
-import { closeSheet, showContext, showDialog, showMenu, showPicker, showTabs, showUpload } from "./sheet.ts";
+import { closePrompt, showContext, showDialog, showMenu, showPicker, showSignIn, showTabs, showUpload } from "./sheet.ts";
 import { forwardTouches } from "./touch.ts";
 
 const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 
 let toastTimer = 0;
-function toast(text: string): void {
+function toast(text: string, stay = false): void {
   $("#toast").textContent = text;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => ($("#toast").textContent = ""), 3_500);
+  if (!stay) toastTimer = window.setTimeout(() => ($("#toast").textContent = ""), 3_500);
 }
 
 function startPairing(): void {
@@ -40,14 +40,19 @@ function startBrowser(): void {
   const video = $<HTMLVideoElement>("#video");
   const canvas = $<HTMLCanvasElement>("#fallback");
   const address = $<HTMLInputElement>("#address");
-  let state: BrowserState = { tabs: [], activeId: null, loading: false, canGoBack: false, canGoForward: false, desktop: false };
+  let state: BrowserState = { tabs: [], activeId: null, loading: false, canGoBack: false, canGoForward: false, desktop: false, crashed: false };
   let installPrompt: (Event & { prompt(): Promise<void> }) | null = null;
   let lastTouchY = 0;
   let lastTouchAt = 0;
   let editingAddress = false;
+  /** File requests whose files are on their way. */
+  const uploading = new Set<string>();
+  /** Of each file request, the newest `turn`: it is asked again on every connection. */
+  const turns = new Map<string, number>();
 
   const connection = new Connection(video, canvas, {
     open: () => sendViewport(),
+    viewport: () => measure(),
     message: receive,
     status: (text, action) => {
       $("#status span").textContent = text;
@@ -63,13 +68,10 @@ function startBrowser(): void {
   // The page keeps its size while the keyboard is up, as in Chrome. Only a rotation or a real resize changes it.
   let viewport: Viewport | null = null;
   let resizeTimer = 0;
+  // Beyond 3 a phone screen shows no more detail, and the video costs far more.
+  const measure = (): Viewport => ({ width: stage.clientWidth, height: stage.clientHeight, dpr: Math.min(devicePixelRatio, 3) });
   function sendViewport(): void {
-    viewport = {
-      width: stage.clientWidth,
-      height: stage.clientHeight,
-      // Beyond 3 a phone screen shows no more detail, and the video costs far more.
-      dpr: Math.min(devicePixelRatio, 3),
-    };
+    viewport = measure();
     send({ type: "viewport", viewport });
   }
   new ResizeObserver(() => {
@@ -98,6 +100,10 @@ function startBrowser(): void {
     if (video.paused) void video.play().catch(() => {});
   }, { passive: true });
   forwardTouches(stage, send, () => shift);
+  // Android can pause it while another app is in front, such as the photo picker.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && video.paused) void video.play().catch(() => {});
+  });
 
   function receive(message: ServerMessage): void {
     switch (message.type) {
@@ -116,10 +122,14 @@ function startBrowser(): void {
         return showContext(message.target, send, toast);
       case "dialog":
         return showDialog(message, send);
-      case "dialogClosed":
-        return closeSheet();
+      case "signIn":
+        return showSignIn(message.signIn, send);
+      case "promptClosed":
+        return closePrompt(message.id);
       case "file":
-        return showUpload(message.multiple, send, upload);
+        turns.set(message.id, message.turn);
+        if (uploading.has(message.id)) return;
+        return showUpload(message, send, (files) => void upload(message.id, files));
       case "toast":
         return toast(message.text);
     }
@@ -130,6 +140,9 @@ function startBrowser(): void {
     // Blank and chrome:// pages show the start screen instead.
     const url = active && /^https?:/.test(active.url) ? active.url : "";
     $("#start").hidden = url !== "" || !active;
+    $("#crashed").hidden = !state.crashed;
+    // No picture will come to take "Starting…" away.
+    if (state.crashed) $("#status span").textContent = "";
     $("#progress").hidden = !state.loading;
     $("#tab-count").textContent = String(state.tabs.length);
     $<HTMLButtonElement>("#back").disabled = !state.canGoBack;
@@ -139,18 +152,31 @@ function startBrowser(): void {
     }
   }
 
-  async function upload(files: File[]): Promise<void> {
-    if (files.length === 0) return send({ type: "fileCancel" });
-    toast(files.length === 1 ? `Sending ${files[0]!.name}…` : `Sending ${files.length} files…`);
+  async function upload(id: string, files: File[]): Promise<void> {
+    if (files.length === 0) return send({ type: "fileCancel", id });
+    uploading.add(id);
+    const choice = crypto.randomUUID();
+    const turn = String(turns.get(id));
     for (const [index, file] of files.entries()) {
-      const query = new URLSearchParams({ name: file.name, ...(index === files.length - 1 ? { last: "1" } : {}) });
-      const response = await fetch(`/api/upload?${query}`, { method: "POST", body: file }).catch(() => null);
-      if (!response?.ok) {
-        send({ type: "fileCancel" });
-        return toast("The file could not be sent");
-      }
+      toast(files.length === 1 ? `Sending ${file.name}…` : `Sending ${index + 1} of ${files.length}…`, true);
+      const query = new URLSearchParams({ id, choice, turn, index: String(index), name: file.name });
+      if (index === files.length - 1) query.set("last", "1");
+      if (await post(`/api/upload?${query}`, file)) continue;
+      uploading.delete(id);
+      send({ type: "fileCancel", id });
+      return toast("That could not be sent. Try again on the page.");
     }
-    toast("Sent");
+    toast(files.length === 1 ? "Sent" : `Sent ${files.length} files`);
+  }
+
+  /** Again if the network drops, but not if the PC says no. */
+  async function post(url: string, body: File): Promise<boolean> {
+    for (const wait of [1_000, 3_000, 6_000, 0]) {
+      const response = await fetch(url, { method: "POST", body }).catch(() => null);
+      if (response) return response.ok;
+      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    return false;
   }
 
   address.addEventListener("focus", () => {
@@ -168,6 +194,7 @@ function startBrowser(): void {
     address.blur();
     if (input) send({ type: "navigate", input });
   });
+  $("#crashed button").onclick = () => send({ type: "reload" });
   $("#back").onclick = () => send({ type: "history", delta: -1 });
   $("#tabs").onclick = () => showTabs(state, send);
   $("#menu").onclick = () => {
@@ -190,6 +217,13 @@ function startBrowser(): void {
   connection.connect();
 }
 
-const { paired } = await fetch("/api/session").then((response) => response.json());
-if (paired && !location.hash.includes("token=")) startBrowser();
+const slow = setTimeout(() => ($("#offline").hidden = false), 2_000);
+let session = await getSession();
+while (!session) {
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  session = await getSession();
+}
+clearTimeout(slow);
+$("#offline").hidden = true;
+if (session.paired && !location.hash.includes("token=")) startBrowser();
 else startPairing();

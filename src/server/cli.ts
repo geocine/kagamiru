@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { format } from "node:util";
@@ -7,7 +6,7 @@ import QRCode from "qrcode";
 import { APP_NAME, IDLE_MS, PORT, PROJECT_ROOT, SERVE_PORT, STATE_DIR } from "./config.ts";
 import { lockHolder, takeLock } from "./lock.ts";
 import { startServer } from "./server.ts";
-import { installTask, isTaskInstalled, removeTask, startTask } from "./service.ts";
+import { addShortcuts, installTask, isTaskInstalled, powershell, removeShortcuts, removeTask, startTask } from "./service.ts";
 import { checkRoute, publish, readTailnet, unpublish, waitForHttps, type Tailnet } from "./tailscale.ts";
 
 const LOG_FILE = join(STATE_DIR, "kagamiru.log");
@@ -19,6 +18,7 @@ const HELP = `${APP_NAME}: your PC's Chrome on your phone, over Tailscale.
   kagamiru service install   Run in the background and start with Windows
   kagamiru service [status | restart | uninstall]
   kagamiru open              Open the browser window on this PC, to sign in to accounts
+  kagamiru hide              Put that window away again. The phone goes on.
   kagamiru serve [--local]   Run in this terminal instead. --local skips Tailscale.
   kagamiru pair              Show a QR code to link a phone
   kagamiru devices           List linked phones
@@ -136,9 +136,8 @@ async function waitForTailnet(keepTrying: boolean): Promise<Tailnet> {
 async function openHere(): Promise<void> {
   const { body } = await admin<{ pid: number }>("open", "POST");
   if (process.platform !== "win32") return;
-  // Windows lets only the program in use put a window in front. That is this terminal, not the background service.
-  const script = `(New-Object -ComObject WScript.Shell).AppActivate(${Number(body.pid)})`;
-  execFile("powershell.exe", ["-NoProfile", "-Command", script], { windowsHide: true }, () => {});
+  // Windows lets only the program in use put a window in front. That is this command, not the background service.
+  await powershell(`(New-Object -ComObject WScript.Shell).AppActivate(${Number(body.pid)})`).catch(() => {});
 }
 
 /** Ends the running server, if any, and returns once it and its Chrome are gone. */
@@ -194,6 +193,7 @@ async function service(action: string | undefined): Promise<void> {
       await readTailnet();
       await checkRoute(PORT, SERVE_PORT, readJson<Route>(ROUTE_FILE)?.port);
       await installTask();
+      await addShortcuts().catch((error) => console.error(`No Start menu shortcuts: ${error.message}`));
       await stop();
       return startService();
     case "restart":
@@ -202,6 +202,7 @@ async function service(action: string | undefined): Promise<void> {
       return startService();
     case "uninstall":
       if (await isTaskInstalled()) await removeTask();
+      await removeShortcuts().catch((error) => console.error(`The Start menu shortcuts are still there: ${error.message}`));
       await stop();
       await unpublishRoute();
       console.log(`${APP_NAME} no longer starts with Windows. Your logins and linked phones are kept in ${STATE_DIR}`);
@@ -224,6 +225,11 @@ async function main([command, argument]: string[]): Promise<void> {
       return service(argument);
     case "open":
       return openHere();
+    case "hide":
+      await admin("hide", "POST");
+      // To the desktop, or what is typed next would still go to the hidden window.
+      if (process.platform === "win32") await powershell("(New-Object -ComObject WScript.Shell).AppActivate('Program Manager')").catch(() => {});
+      return;
     case "pair":
       return showPairing();
     case "devices": {

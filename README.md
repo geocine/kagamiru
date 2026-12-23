@@ -30,7 +30,8 @@ Scan the QR code with your Android phone, which needs Tailscale too. Done: it st
 | --- | --- |
 | `pair` | Link another phone |
 | `status` | What is running |
-| `open` | Show the browser on the PC, for example for a passkey |
+| `open` | Show the browser on the PC, for example for a passkey (also in the Start menu) |
+| `hide` | Put it away again |
 | `service:restart` | After a change to the code or settings |
 | `service:uninstall` | Remove it. Logins are kept. |
 

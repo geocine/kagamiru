@@ -83,6 +83,9 @@
     element.dispatchEvent(new Event("change", { bubbles: true }));
   };
 
+  // Chrome's own control, for someone at the PC while no phone is connected.
+  globalThis.kagamiruOpen = (id) => pickers.get(id)?.showPicker();
+
   // Bubble phase on purpose: a site with its own menu cancels the event first, and keeps it.
   addEventListener("contextmenu", (event) => {
     if (!event.isTrusted || event.defaultPrevented) return;

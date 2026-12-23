@@ -17,6 +17,7 @@
     "start": "node src/server/cli.ts serve",
     "pair": "node src/server/cli.ts pair",
     "open": "node src/server/cli.ts open",
+    "hide": "node src/server/cli.ts hide",
     "status": "node src/server/cli.ts service status",
     "service:install": "node src/server/cli.ts service install",
     "service:restart": "node src/server/cli.ts service restart",

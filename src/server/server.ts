@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { basename, extname, join, normalize, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { CaptureCommand, CaptureEvent, ClientMessage, ServerMessage } from "../shared/protocol.ts";
+import type { CaptureCommand, CaptureEvent, ClientMessage, ServerMessage, Viewport } from "../shared/protocol.ts";
 import { Auth, secretsMatch } from "./auth.ts";
 import { Browser, EXTENSION_ORIGIN } from "./browser.ts";
 import { PROJECT_ROOT } from "./config.ts";
@@ -15,6 +15,8 @@ import { isTailnetAddress } from "./tailscale.ts";
 const COOKIE = "kagamiru_session";
 const DIST = join(PROJECT_ROOT, "dist");
 const MAX_BODY = 4_096;
+/** How long the capture page gets to come back by itself before Chrome is started again. */
+const CAPTURE_WAIT_MS = 15_000;
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript",
@@ -55,7 +57,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const captureSecret = randomBytes(32).toString("base64url");
   const uploads = join(stateDir, "uploads");
 
-  type Phone = { socket: WebSocket; deviceId: string; address: string | null; jpeg: boolean; visible: boolean };
+  type Phone = { socket: WebSocket; deviceId: string; address: string | null; jpeg: boolean; visible: boolean; viewport: Viewport | null; frames: (() => void)[] };
   let phone: Phone | null = null;
   let capture: WebSocket | null = null;
   let port = options.port;
@@ -90,14 +92,18 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     async () => {
       // Pages may read a file long after it was chosen, but not after Chrome has closed.
       rmSync(uploads, { recursive: true, force: true });
-      const browser = await Browser.launch(join(stateDir, "profile"), options.chromeArgs);
+      const browser = await Browser.launch(join(stateDir, "profile"), options.chromeArgs, phone?.viewport);
       // Quiet until it is ready; connectPhone sends the first state.
       browser.on("message", (message: ServerMessage) => {
-        if (message.type === "file") forgetFiles();
         if (chrome.current === browser) toPhone(message);
       });
       browser.on("capture", () => startCapture(false));
-      browser.on("frame", (jpeg: Buffer, done: () => void) => (phone ? phone.socket.send(jpeg, done) : done()));
+      // Chrome makes no more pictures until the phone has these, so on a slow link they get fewer, not older.
+      browser.on("frame", (jpeg: Buffer, done: () => void) => {
+        if (!phone) return done();
+        phone.frames.push(done);
+        phone.socket.send(jpeg);
+      });
       try {
         await browser.connectCapture(port, captureSecret);
       } catch (error) {
@@ -136,7 +142,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       toCapture({ type: "audible" });
     });
 
-  const toPhone = (message: ServerMessage) => phone?.socket.send(JSON.stringify(message));
+  let turn = 0;
+  const toPhone = (message: ServerMessage) =>
+    phone?.socket.send(JSON.stringify(message.type === "file" ? { ...message, turn } : message));
   const toCapture = (command: CaptureCommand) => capture?.send(JSON.stringify(command));
 
   function startCapture(restart: boolean): void {
@@ -163,7 +171,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     // Tailscale Serve sets this header itself, and nothing but this PC can reach the port directly.
     const forwarded = String(request.headers["x-forwarded-for"] ?? "").split(",").at(-1)!.trim();
     const address = isTailnetAddress(forwarded) ? forwarded : null;
-    sockets.handleUpgrade(request, socket, head, (ws) => connectPhone(ws, paired.id, address));
+    sockets.handleUpgrade(request, socket, head, (ws) => connectPhone(ws, paired.id, address, readViewport(url.searchParams)));
   });
 
   function connectCapture(socket: WebSocket): void {
@@ -174,25 +182,40 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (event.type === "audible") return audibleReply?.(event.audible);
       if (event.type === "error") {
         console.error(`Capture: ${event.message}`);
-        toPhone({ type: "toast", text: "This page could not be streamed" });
+        if (event.noVideo) toPhone({ type: "noVideo" });
         return;
       }
       const signal = fromPc(event.signal, options.tailnetAddress ?? null);
-      if (signal) toPhone({ type: "signal", signal });
+      if (signal) toPhone({ type: "signal", peer: event.peer, signal });
     });
     socket.on("close", () => {
-      if (capture === socket) capture = null;
+      if (capture !== socket) return;
+      capture = null;
+      const browser = chrome.current;
+      if (!browser || closing) return;
+      setTimeout(async () => {
+        if (capture || chrome.current !== browser || openedOnPc) return;
+        console.error("The capture page is gone, so Chrome is started again");
+        await chrome.close();
+        phone?.socket.close(); // It connects again, which opens Chrome.
+      }, CAPTURE_WAIT_MS);
     });
     startCapture(true);
   }
 
-  function connectPhone(socket: WebSocket, deviceId: string, address: string | null): void {
+  function connectPhone(socket: WebSocket, deviceId: string, address: string | null, viewport: Viewport | null): void {
     if (phone) {
       toPhone({ type: "replaced" });
       phone.socket.close();
+      pictureDone(phone);
+      chrome.current?.releaseTouch();
     }
-    const mine: Phone = { socket, deviceId, address, jpeg: false, visible: true };
+    const mine: Phone = { socket, deviceId, address, jpeg: false, visible: true, viewport, frames: [] };
     phone = mine;
+    turn++;
+    void chrome.current?.setScreencast(false).catch(report);
+    const script = appScript();
+    if (script) toPhone({ type: "app", script });
     const ready = chrome.open();
     ready
       .then((browser) => {
@@ -216,22 +239,33 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     let streaming = false;
     socket.on("message", async (data) => {
-      const browser = await ready.catch(() => null);
-      if (phone !== mine || !browser) return;
+      alive = true;
       const message = parse<ClientMessage>(String(data));
       if (!message) return;
-      if (message.type === "fileCancel") forgetFiles();
-      if (message.type === "signal") {
-        toCapture({ type: "signal", signal: fromPhone(message.signal, address) });
-      } else if (message.type === "visible") {
+      if (message.type === "ping") return socket.send(JSON.stringify({ type: "pong" } satisfies ServerMessage));
+      if (message.type === "frame") return mine.frames.shift()?.();
+      if (message.type === "visible") {
         mine.visible = message.visible;
-        watchIdle();
+        if (phone === mine) watchIdle();
+        return;
+      }
+      const browser = await ready.catch(() => null);
+      if (phone !== mine || !browser) return;
+      if (message.type === "signal") {
+        toCapture({ type: "signal", peer: message.peer, signal: fromPhone(message.signal, address) });
       } else if (message.type === "stream") {
         streaming = true;
         mine.jpeg = message.transport === "jpeg";
         if (mine.jpeg) toCapture({ type: "stop" });
-        void browser.setScreencast(mine.jpeg).catch(report);
+        // Going back to video, pictures go on until it has arrived.
+        if (mine.jpeg) {
+          pictureDone(mine);
+          void browser.setScreencast(true).catch(report);
+        }
         startCapture(true);
+        if (browser.prompt) toPhone(browser.prompt);
+      } else if (message.type === "video") {
+        if (!mine.jpeg) void browser.setScreencast(false).catch(report);
       } else if (streaming) {
         // A size that comes before the stream request, while Chrome wakes, would start the picture twice.
         browser.handle(message).catch(report);
@@ -241,12 +275,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       clearInterval(heartbeat);
       if (phone !== mine) return;
       phone = null;
-      forgetFiles();
+      pictureDone(mine);
       toCapture({ type: "stop" });
       void chrome.current?.setScreencast(false).catch(report);
       void chrome.current?.setViewport(null).catch(report);
       watchIdle();
     });
+  }
+
+  /** Pictures still on their way when the phone goes, which nobody will confirm any more. */
+  function pictureDone({ frames }: Phone): void {
+    for (const done of frames.splice(0)) done();
   }
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -272,6 +311,12 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         await browser.showWindow();
         return json(response, 200, { pid: browser.pid });
       }
+      if (request.method === "POST" && url.pathname === "/admin/hide") {
+        openedOnPc = false;
+        await chrome.current?.hideWindow();
+        watchIdle();
+        return json(response, 200, {});
+      }
       if (request.method === "POST" && url.pathname === "/admin/stop") {
         response.on("finish", () => void close());
         return json(response, 200, {});
@@ -293,30 +338,58 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
     if (request.method === "POST" && url.pathname === "/api/upload") {
       if (!trustedOrigin(request) || !device(request)) return json(response, 401, { error: "Not paired" });
-      const browser = chrome.current;
-      if (!browser?.expectsFiles) return json(response, 409, { error: "The page is not asking for a file" });
-      const files = pendingFiles;
-      const folder = join(uploads, randomBytes(8).toString("hex"));
-      mkdirSync(folder, { recursive: true });
-      const name = basename(url.searchParams.get("name") ?? "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_") || "file";
-      const path = join(folder, name);
-      await pipeline(request, createWriteStream(path));
-      // The page may have been closed, or have asked again, while this was on its way.
-      if (files !== pendingFiles) return json(response, 409, { error: "The page is no longer asking for a file" });
-      files.push(path);
-      if (url.searchParams.has("last")) {
-        forgetFiles();
-        await browser.setFiles(files);
-      }
-      return json(response, 200, { ok: true });
+      return upload(request, response, url.searchParams);
     }
 
     if (request.method !== "GET") return json(response, 405, { error: "Not allowed" });
     serveStatic(url.pathname, response);
   }
-  // Sent for the page's current request, and never carried over to the next one.
-  let pendingFiles: string[] = [];
-  const forgetFiles = () => void (pendingFiles = []);
+
+  /**
+   * Files come one by one, for the request with this id and no other. `choice` is one selection made on a phone: if the
+   * same request is answered twice, as by a phone that was restarted meanwhile, the one of the later connection counts, whole. Whichever connection the phone has by then:
+   * on a mobile network a large photo can outlive several. A repeated one, sent as its answer got lost, is fine.
+   */
+  type Batch = { choice: string; turn: number; paths: string[] };
+  const batches = new Map<string, Batch>();
+  let delivered = "";
+  async function upload(request: IncomingMessage, response: ServerResponse, params: URLSearchParams): Promise<void> {
+    const id = params.get("id") ?? "";
+    const index = Number(params.get("index"));
+    const choice = params.get("choice") ?? "";
+    const answeredIn = Number(params.get("turn"));
+    const isDelivered = () => delivered === `${id} ${choice}`;
+    if (isDelivered()) return json(response, 200, { ok: true });
+    const gone = () => json(response, 409, { error: "The page is no longer asking for this file" });
+    if (!choice || !chrome.current?.expectsFiles(id)) return gone();
+    for (const other of batches.keys()) if (!chrome.current.expectsFiles(other)) batches.delete(other);
+    const batch: Batch = batches.get(id) ?? { choice, turn: answeredIn, paths: [] };
+    batches.set(id, batch);
+    if (batch.choice !== choice) {
+      if (index !== 0 || !(answeredIn > batch.turn)) return gone();
+      Object.assign(batch, { choice, turn: answeredIn, paths: [] });
+    }
+    const folder = join(uploads, randomBytes(8).toString("hex"));
+    mkdirSync(folder, { recursive: true });
+    const name = basename(params.get("name") ?? "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_") || "file";
+    const path = join(folder, name);
+    try {
+      await pipeline(request, createWriteStream(path));
+    } catch {
+      return rmSync(folder, { recursive: true, force: true }); // The connection broke. The phone sends it again.
+    }
+    if (isDelivered()) return json(response, 200, { ok: true });
+    // The page may have been closed, or have asked again, while this was on its way.
+    const browser = chrome.current;
+    if (batch.choice !== choice || !browser?.expectsFiles(id) || !(index >= 0 && index <= batch.paths.length)) return gone();
+    batch.paths.length = index;
+    batch.paths.push(path);
+    if (params.has("last")) {
+      if (!(await browser.setFiles(id, batch.paths, () => batch.choice === choice))) return gone();
+      delivered = `${id} ${choice}`;
+    }
+    return json(response, 200, { ok: true });
+  }
 
   const runtimeFile = join(stateDir, "runtime.json");
   const { promise: closed, resolve: resolveClosed } = Promise.withResolvers<void>();
@@ -349,6 +422,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     closed,
     close,
   };
+}
+
+function readViewport(params: URLSearchParams): Viewport | null {
+  const [width, height, dpr] = ["width", "height", "dpr"].map((name) => Number(params.get(name)));
+  return width && height && dpr && width > 0 && height > 0 && dpr > 0 ? { width, height, dpr } : null;
+}
+
+/** Its name changes with its content. Null if the app is not built, as in tests. */
+function appScript(): string | null {
+  const page = join(DIST, "index.html");
+  return existsSync(page) ? (readFileSync(page, "utf8").match(/src="(\/assets\/[^"]+\.js)"/)?.[1] ?? null) : null;
 }
 
 function serveStatic(pathname: string, response: ServerResponse): void {

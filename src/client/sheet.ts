@@ -1,7 +1,9 @@
-import type { BrowserState, ClientMessage, ContextTarget, Picker } from "../shared/protocol.ts";
+import type { BrowserState, ClientMessage, ContextTarget, Picker, SignIn } from "../shared/protocol.ts";
 
 const sheet = document.querySelector<HTMLDialogElement>("#sheet")!;
 let onDismiss: (() => void) | null = null;
+/** The page's question on show, if it is one. */
+let promptId = "";
 
 export function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -14,8 +16,11 @@ export function element<K extends keyof HTMLElementTagNameMap>(
 }
 
 /** `dismissed` runs only if the sheet closes without a choice being made. */
-function open(children: Node[], dismissed: (() => void) | null = null): void {
+function open(children: Node[], dismissed: (() => void) | null = null, id = ""): void {
+  // Asked again after a reconnect. What was typed stays, and the phone's own file picker may be open over it.
+  if (id && id === promptId) return;
   closeSheet();
+  promptId = id;
   sheet.replaceChildren(...children);
   onDismiss = dismissed;
   sheet.showModal();
@@ -23,7 +28,13 @@ function open(children: Node[], dismissed: (() => void) | null = null): void {
 
 export function closeSheet(): void {
   onDismiss = null;
+  promptId = "";
   if (sheet.open) sheet.close();
+}
+
+/** The page's question was answered elsewhere, or is no longer asked. */
+export function closePrompt(id: string): void {
+  if (id === promptId) closeSheet();
 }
 
 const choose = (action: () => void) => () => {
@@ -35,8 +46,11 @@ sheet.addEventListener("click", (event) => {
   if (event.target === sheet) sheet.close();
 });
 sheet.addEventListener("close", () => {
+  // This comes a moment after closing. By then the next sheet can be open, and this is not about that one.
+  if (sheet.open) return;
   const dismissed = onDismiss;
   onDismiss = null;
+  promptId = "";
   dismissed?.();
 });
 
@@ -123,9 +137,9 @@ export function showContext(target: ContextTarget, send: Send, toast: (text: str
   open([heading(title), ...rows.map((row) => element("div", { className: "row" }, row))]);
 }
 
-export function showDialog(dialog: { kind: string; message: string; defaultText: string }, send: Send): void {
+export function showDialog(dialog: { id: string; kind: string; message: string; defaultText: string }, send: Send): void {
   const input = dialog.kind === "prompt" ? element("input", { className: "field", value: dialog.defaultText, ariaLabel: "Answer" }) : null;
-  const reply = (accept: boolean) => send({ type: "dialogReply", accept, ...(input ? { text: input.value } : {}) });
+  const reply = (accept: boolean) => send({ type: "dialogReply", id: dialog.id, accept, ...(input ? { text: input.value } : {}) });
   const leaving = dialog.kind === "beforeunload";
   open(
     [
@@ -137,21 +151,47 @@ export function showDialog(dialog: { kind: string; message: string; defaultText:
       ),
     ],
     () => reply(dialog.kind === "alert"),
+    dialog.id,
   );
 }
 
-export function showUpload(multiple: boolean, send: Send, upload: (files: File[]) => void): void {
-  const input = element("input", { type: "file", multiple, hidden: true });
+export function showSignIn({ id, title, accounts }: SignIn, send: Send): void {
+  const reply = (accept: boolean, account: number | null = null) => send({ type: "signInReply", id, accept, account });
+  const rows = accounts.map(({ name, email, isNew }, index) => {
+    const row = item(name || email, () => reply(true, index));
+    const note = [name && email, isNew && "makes a new account here"].filter(Boolean).join(" · ");
+    if (note) row.append(element("small", {}, note));
+    return element("div", { className: "row" }, row);
+  });
+  open(
+    [
+      heading(title),
+      ...rows,
+      actions(
+        element("button", { onclick: () => sheet.close() }, "Cancel"),
+        ...(rows.length ? [] : [element("button", { className: "primary", onclick: choose(() => reply(true)) }, "Continue")]),
+      ),
+    ],
+    () => reply(false),
+    id,
+  );
+}
+
+type FileRequest = { id: string; multiple: boolean; accept: string };
+
+export function showUpload({ id, multiple, accept }: FileRequest, send: Send, upload: (files: File[]) => void): void {
+  const input = element("input", { type: "file", multiple, accept, hidden: true });
   input.onchange = () => choose(() => upload([...(input.files ?? [])]))();
   open(
     [
-      heading("This page wants a file"),
+      heading(accept.startsWith("image/") ? "This page wants a picture" : "This page wants a file"),
       input,
       actions(
         element("button", { onclick: () => sheet.close() }, "Cancel"),
         element("button", { className: "primary", onclick: () => input.click() }, "Choose from phone"),
       ),
     ],
-    () => send({ type: "fileCancel" }),
+    () => send({ type: "fileCancel", id }),
+    id,
   );
 }
