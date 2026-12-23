@@ -3,6 +3,9 @@
 </p>
 <h1 align="center">Kagamiru</h1>
 <p align="center">鏡見る, "looking into the mirror"</p>
+<p align="center">
+  <img src="docs/demo.gif" width="800" alt="A page opening and scrolling in Chrome on a PC and, next to it, on a phone" />
+</p>
 
 Your PC's real Chrome, on your phone, over your own Tailscale network. See [PLAN.md](PLAN.md) for the design.
 
