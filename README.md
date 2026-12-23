@@ -7,7 +7,26 @@
   <img src="docs/demo.gif" width="800" alt="A page opening and scrolling in Chrome on a PC and, next to it, on a phone" />
 </p>
 
-Your PC's real Chrome, on your phone, over your own Tailscale network. See [PLAN.md](PLAN.md) for the design.
+**Kagamiru is a remote control for a browser that runs on your PC.** Your phone shows a live picture of it, with sound.
+Whatever you do on the phone happens in the browser on the PC: tap, scroll, pinch, type, switch tabs, send a file.
+
+```
+your phone  ── taps, typing ──►  Chrome on your PC  ──►  websites
+            ◄─ live picture, sound ──
+```
+
+It looks and feels like a normal phone browser, but the pages never run on your phone. So, wherever you are:
+
+- **You stay signed in.** Log in once, and your accounts stay on your PC. The phone holds no passwords or cookies for them.
+- **Websites see your PC**, with your home IP address, not the phone or the network it is on.
+- **Your tabs wait for you.** Close the app, open it later, and carry on where you were.
+- **It is private.** Phone and PC talk over your own [Tailscale](https://tailscale.com) network. Nothing is open to the internet.
+
+Unlike remote desktop, it shares only this browser, not your whole screen, and pages are laid out to fit your phone.
+You can also switch to the desktop version of a site and pinch to zoom. The browser stays out of sight on the PC and has its
+own profile, separate from your everyday Chrome.
+
+It runs on Windows, with Chrome on Android as the phone side. See [PLAN.md](PLAN.md) for how it works.
 
 ## Start
 
