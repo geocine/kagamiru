@@ -1,0 +1,19 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width" />
+<title>Fixture</title>
+<style>body{font:18px system-ui;margin:16px}input,select,button,a{display:block;margin:14px 0;min-height:44px;font-size:18px}#tall{height:3000px;background:linear-gradient(#fff,#88f)}#log{position:sticky;top:0;background:#ffd;padding:6px}</style>
+<div id="log">ready</div>
+<a id="popup" href="/second" target="_blank">Open popup</a>
+<select id="select"><option>One</option><option>Two</option><option>Three</option></select>
+<button id="alert" onclick="log.textContent = 'confirm ' + confirm('Really?')">Confirm</button>
+<input id="file" type="file" multiple onchange="document.title = 'Files: ' + [...files].map((file) => file.name)" />
+<input id="date" type="date" onchange="log.textContent = 'date ' + value" />
+<button id="sound" onclick="const c=new AudioContext(),o=c.createOscillator();o.connect(c.destination);o.start();log.textContent='sound'">Sound</button>
+<input id="text" placeholder="Type here" oninput="log.textContent = 'text ' + value" onkeydown="if(event.key==='Enter')log.textContent='enter '+value" />
+<iframe id="frame" src="/frame" style="width: 90%; height: 80px; border: 1px solid"></iframe>
+<div id="tall"></div>
+<script>
+  select.onchange = () => (log.textContent = "select " + select.value);
+  visualViewport.addEventListener("resize", () => visualViewport.scale > 1.5 && (document.title = `Zoomed at ${innerWidth}`));
+  addEventListener("scroll", () => (document.title = "Scrolled " + (scrollY > 100)));
+</script>

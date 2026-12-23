@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Kagamiru Capture",
+  "version": "0.1.0",
+  "description": "Streams the active tab to your paired phone.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjtCRzco2rHthzrTPOeoykXoE332Cz1/AvO497jRJmUQhjQRjqT42oj649cRNi1K3Bb22zdj6m6JJCGsa/deKbFWUGgoEjXKeVQeteIYXDHDBqjtsTDN71PZ+1SGaXXJ8uh69tvOl6S1FEdi1fxZG8fD5AYD7OAi2P76GdpbCCO1lWghd+fbmLkzOhWdiUf4MZxh97mTIdy4tHkfGolwtajJBs3Lj63mPptsctK48vAMinTvyJjnnrt8mqQVH0m+bCDYcfik/67UCC5V0ldaMlNW5slrKeEHYFHtxd8u5kqZ5deWCW9xHjiyO1tOHoaCD7RKvtvQRU7U19U+Aac59TwIDAQAB",
+  "permissions": ["tabCapture", "offscreen", "debugger", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "worker.js" }
+}

@@ -1,0 +1,37 @@
+{
+  "name": "kagamiru",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Your PC's real Chrome, streamed to your phone over Tailscale.",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "kagamiru": "src/server/cli.ts"
+  },
+  "scripts": {
+    "build": "vite build",
+    "start": "node src/server/cli.ts serve",
+    "pair": "node src/server/cli.ts pair",
+    "open": "node src/server/cli.ts open",
+    "status": "node src/server/cli.ts service status",
+    "service:install": "node src/server/cli.ts service install",
+    "service:restart": "node src/server/cli.ts service restart",
+    "service:uninstall": "node src/server/cli.ts service uninstall",
+    "check": "tsc --noEmit",
+    "test": "node --test test/unit.test.ts",
+    "test:e2e": "node --test test/e2e.test.ts"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/qrcode": "^1.5.6",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
+  }
+}
