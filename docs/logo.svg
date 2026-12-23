@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="68 68 376 376">
-<title>Kagamiru: a cat climbing out of a mirror</title>
+<title>Kagamiru: a Shiba Inu climbing out of a mirror</title>
 <defs>
 <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6d7cff"/><stop offset="1" stop-color="#2b2458"/></linearGradient>
 <clipPath id="inside"><circle cx="256" cy="256" r="128"/></clipPath>
@@ -10,12 +10,15 @@
 <g clip-path="url(#inside)">
 <path d="M150 210a120 120 0 0 1 70-66" fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="13" stroke-linecap="round"/>
 <path d="M238 139h3" stroke="#fff" stroke-opacity=".75" stroke-width="13" stroke-linecap="round"/>
-<path d="M172 256 176 178q2-12 13-5l49 38h36l49-38q11-7 13 5l4 78q14 24 14 52 0 92-98 92t-98-92q0-28 14-52z" fill="#f4f1fb"/>
-<path d="m188 226 3-32 30 23zM324 226l-3-32-30 23z" fill="#ff9d8f"/>
-<ellipse cx="211" cy="286" rx="27" ry="31" fill="#fff"/><ellipse cx="214" cy="286" rx="22" ry="27" fill="#ffb347"/><ellipse cx="214" cy="287" rx="13" ry="21" fill="#14161f"/><circle cx="207" cy="275" r="8" fill="#fff"/><circle cx="221" cy="298" r="4" fill="#fff"/><ellipse cx="301" cy="286" rx="27" ry="31" fill="#fff"/><ellipse cx="298" cy="286" rx="22" ry="27" fill="#ffb347"/><ellipse cx="298" cy="287" rx="13" ry="21" fill="#14161f"/><circle cx="291" cy="275" r="8" fill="#fff"/><circle cx="305" cy="298" r="4" fill="#fff"/>
-<path d="M249 316h14l-7 8z" fill="#ff6b57" stroke="#ff6b57" stroke-width="4" stroke-linejoin="round"/>
-<path d="M242 333q7 7 14-3 7 10 14 3" fill="none" stroke="#14161f" stroke-width="5" stroke-linecap="round"/>
-<g fill="#ff9d8f" fill-opacity=".6"><ellipse cx="183" cy="323" rx="13" ry="7"/><ellipse cx="329" cy="323" rx="13" ry="7"/></g>
+<path d="M170 236q-6-52 10-74 8-8 18 1l34 33h48l34-33q10-9 18-1 16 22 10 74 18 26 18 58 0 96-104 96t-104-96q0-32 18-58z" fill="#f0a04b"/>
+<path d="M184 214q-2-24 5-36l25 24zM328 214q2-24-5-36l-25 24z" fill="#8a4a2b"/>
+<path d="M152 300q6-22 34-16 30 6 46 10 10-22 24-22t24 22q16-4 46-10 28-6 34 16 0 90-104 90t-104-90z" fill="#fff6ea"/>
+<g fill="#fff6ea"><ellipse cx="216" cy="238" rx="13" ry="8" transform="rotate(-14 216 238)"/><ellipse cx="296" cy="238" rx="13" ry="8" transform="rotate(14 296 238)"/></g>
+<ellipse cx="211" cy="272" rx="15" ry="18" fill="#14161f"/><circle cx="206" cy="265" r="6" fill="#fff"/><circle cx="216" cy="279" r="3" fill="#fff"/><ellipse cx="301" cy="272" rx="15" ry="18" fill="#14161f"/><circle cx="296" cy="265" r="6" fill="#fff"/><circle cx="306" cy="279" r="3" fill="#fff"/>
+<path d="M243 331h26v14q0 14-13 14t-13-14z" fill="#ff6b57"/>
+<path d="M230 324q4 11 14 11 12 0 12-14 0 14 12 14 10 0 14-11" fill="none" stroke="#14161f" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M240 300q0-8 16-8t16 8q0 8-16 18-16-10-16-18z" fill="#14161f"/>
+<g fill="#ff9d8f" fill-opacity=".65"><ellipse cx="186" cy="314" rx="14" ry="8"/><ellipse cx="326" cy="314" rx="14" ry="8"/></g>
 </g>
-<rect x="171" y="352" width="58" height="66" rx="29" fill="#f4f1fb"/><path d="M191 398v12M209 398v12" stroke="#b9b3d6" stroke-width="5" stroke-linecap="round"/><rect x="283" y="352" width="58" height="66" rx="29" fill="#f4f1fb"/><path d="M303 398v12M321 398v12" stroke="#b9b3d6" stroke-width="5" stroke-linecap="round"/>
+<rect x="171" y="352" width="58" height="66" rx="29" fill="#fff6ea"/><path d="M191 398v12M209 398v12" stroke="#d9b48c" stroke-width="5" stroke-linecap="round"/><rect x="283" y="352" width="58" height="66" rx="29" fill="#fff6ea"/><path d="M303 398v12M321 398v12" stroke="#d9b48c" stroke-width="5" stroke-linecap="round"/>
 </svg>

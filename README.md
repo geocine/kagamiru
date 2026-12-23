@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.svg" width="200" alt="A white cat climbing out of a flower-shaped mirror" />
+  <img src="docs/logo.svg" width="200" alt="A Shiba Inu climbing out of a flower-shaped mirror" />
 </p>
 <h1 align="center">Kagamiru</h1>
 <p align="center">鏡見る, "looking into the mirror"</p>
