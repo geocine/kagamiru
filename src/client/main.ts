@@ -1,10 +1,13 @@
-import type { BrowserState, ServerMessage, Viewport } from "../shared/protocol.ts";
+import type { BrowserState, Download, ServerMessage, Viewport } from "../shared/protocol.ts";
 import { Connection, getSession } from "./connection.ts";
 import { Keyboard } from "./keyboard.ts";
-import { closePrompt, showContext, showDialog, showMenu, showPicker, showSignIn, showTabs, showUpload } from "./sheet.ts";
+import { Meter } from "./meter.ts";
+import { closePrompt, showContext, showCopied, showDialog, showMenu, showPicker, showSignIn, showTabs, showUpload } from "./sheet.ts";
 import { forwardTouches } from "./touch.ts";
 
 const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+
+const MAX_PASTE = 200_000;
 
 let toastTimer = 0;
 function toast(text: string, stay = false): void {
@@ -12,6 +15,9 @@ function toast(text: string, stay = false): void {
   clearTimeout(toastTimer);
   if (!stay) toastTimer = window.setTimeout(() => ($("#toast").textContent = ""), 3_500);
 }
+
+const formatSize = (bytes: number): string =>
+  bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
 
 function startPairing(): void {
   $("#pair").hidden = false;
@@ -63,6 +69,7 @@ function startBrowser(): void {
     },
   });
   const send = connection.send.bind(connection);
+  const meter = new Meter($("#meter"), connection);
   const keyboard = new Keyboard($<HTMLInputElement>("#ime"), send);
 
   // The page keeps its size while the keyboard is up, as in Chrome. Only a rotation or a real resize changes it.
@@ -119,7 +126,10 @@ function startBrowser(): void {
       case "picker":
         return showPicker(message.picker, send);
       case "context":
-        return showContext(message.target, send, toast);
+        return showContext(message.target, send, toast, paste);
+      case "copy":
+        // Refused if the app is not in front, or the tap is too long ago. Then it takes another one.
+        return void navigator.clipboard.writeText(message.text).then(() => toast("Copied"), () => showCopied(message.text, toast));
       case "dialog":
         return showDialog(message, send);
       case "signIn":
@@ -130,6 +140,10 @@ function startBrowser(): void {
         turns.set(message.id, message.turn);
         if (uploading.has(message.id)) return;
         return showUpload(message, send, (files) => void upload(message.id, files));
+      case "path":
+        return meter.setPath(message.relay);
+      case "downloads":
+        return offerDownload(message.files);
       case "toast":
         return toast(message.text);
     }
@@ -150,6 +164,34 @@ function startBrowser(): void {
       address.dataset.url = url;
       address.value = url && new URL(url).host.replace(/^www\./, "");
     }
+  }
+
+  /** One at a time. The next one follows once this one is answered. */
+  function offerDownload(files: Download[]): void {
+    const [file] = files;
+    $("#download").hidden = !file;
+    if (!file) return;
+    toast("");
+    const more = files.length > 1 ? ` · ${files.length - 1} more` : "";
+    $("#download span").textContent = file.name;
+    $("#download small").textContent = `${formatSize(file.size)}${more}`;
+    const [save, dismiss] = document.querySelectorAll<HTMLButtonElement>("#download button");
+    save!.onclick = () => {
+      const link = document.createElement("a");
+      link.href = `/api/download?id=${encodeURIComponent(file.id)}`;
+      link.download = file.name;
+      link.click();
+      send({ type: "downloadSeen", id: file.id });
+    };
+    dismiss!.onclick = () => send({ type: "downloadSeen", id: file.id });
+  }
+
+  async function paste(): Promise<void> {
+    const text = await navigator.clipboard.readText().catch(() => null);
+    if (text === null) return toast("Allow this app to see the clipboard, or paste with your keyboard");
+    if (!text) return toast("There is no text to paste");
+    if (text.length > MAX_PASTE) return toast("That is too long to paste");
+    send({ type: "paste", text });
   }
 
   async function upload(id: string, files: File[]): Promise<void> {
@@ -199,7 +241,7 @@ function startBrowser(): void {
   $("#tabs").onclick = () => showTabs(state, send);
   $("#menu").onclick = () => {
     const prompt = installPrompt;
-    showMenu(state, send, prompt && (() => void prompt.prompt().then(() => (installPrompt = null))));
+    showMenu(state, send, paste, meter, prompt && (() => void prompt.prompt().then(() => (installPrompt = null))));
   };
   addEventListener("beforeinstallprompt", (event) => {
     event.preventDefault();

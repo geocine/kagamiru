@@ -32,7 +32,10 @@ export type Picker = {
 /** Chrome's own "Sign in with…" box. `accounts` is empty when it only asks to go on. */
 export type SignIn = { id: string; title: string; accounts: { name: string; email: string; isNew: boolean }[] };
 
-export type ContextTarget = { link: string; image: string; selection: string };
+export type ContextTarget = { link: string; image: string; selection: string; editable: boolean };
+
+/** A file that a page saved on the PC, for the phone to fetch from /api/download. */
+export type Download = { id: string; name: string; size: number };
 
 export type ServerMessage =
   /** Sent first: the phone app being served now. An open one that is older reloads. */
@@ -43,6 +46,8 @@ export type ServerMessage =
   | { type: "focus"; field: Field | null }
   | { type: "picker"; picker: Picker }
   | { type: "context"; target: ContextTarget }
+  /** The page put this on the clipboard. */
+  | { type: "copy"; text: string }
   /** These three wait for an answer, and come again with the same id when a phone reconnects. */
   | { type: "dialog"; id: string; kind: string; message: string; defaultText: string }
   | { type: "signIn"; signIn: SignIn }
@@ -51,15 +56,21 @@ export type ServerMessage =
   /** Answered, or no longer asked. */
   | { type: "promptClosed"; id: string }
   | { type: "toast"; text: string }
+  /** Those the phone has neither fetched nor turned down. */
+  | { type: "downloads"; files: Download[] }
   /** This page cannot be sent as video. Ask for pictures instead. */
   | { type: "noVideo" }
   | { type: "pong" }
+  /** The Tailscale relay between phone and PC, or null when they reach each other directly. */
+  | { type: "path"; relay: string | null }
   | { type: "replaced" }
   | { type: "closed" };
 
 export type ClientMessage =
   /** Answered with a pong at once, even while Chrome is still starting. */
   | { type: "ping" }
+  /** Asks for a `path`. */
+  | { type: "path" }
   /** A JPEG picture has arrived. Only then is the next one sent. */
   | { type: "frame" }
   | { type: "viewport"; viewport: Viewport }
@@ -70,6 +81,8 @@ export type ClientMessage =
   | { type: "signal"; peer: number; signal: Signal }
   | { type: "touch"; phase: "touchStart" | "touchMove" | "touchEnd" | "touchCancel"; points: TouchPoint[] }
   | { type: "text"; text: string }
+  /** From the phone's clipboard. */
+  | { type: "paste"; text: string }
   | { type: "key"; key: "Enter" | "Backspace" | "Tab" | "Escape"; count?: number }
   | { type: "navigate"; input: string }
   | { type: "history"; delta: -1 | 1 }
@@ -83,7 +96,9 @@ export type ClientMessage =
   | { type: "dialogReply"; id: string; accept: boolean; text?: string }
   /** `account` is an index, or null to go on without one. Leave `accept` false to dismiss. */
   | { type: "signInReply"; id: string; accept: boolean; account: number | null }
-  | { type: "fileCancel"; id: string };
+  | { type: "fileCancel"; id: string }
+  /** The phone has seen it, and fetches it or does not want it. */
+  | { type: "downloadSeen"; id: string };
 
 /** Messages between the server and the capture extension, over /capture. */
 export type CaptureCommand =

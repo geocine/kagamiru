@@ -60,12 +60,14 @@ const heading = (text: string) => element("h2", {}, text);
 const actions = (...buttons: HTMLButtonElement[]) => element("div", { className: "actions" }, ...buttons);
 type Send = (message: ClientMessage) => void;
 
-export function showMenu(state: BrowserState, send: Send, install: (() => void) | null): void {
+export function showMenu(state: BrowserState, send: Send, paste: () => void, meter: { on: boolean; toggle(): void }, install: (() => void) | null): void {
   const rows = [
     item("New tab", () => send({ type: "newTab" })),
     item(state.loading ? "Stop" : "Reload", () => send({ type: state.loading ? "stop" : "reload" })),
     ...(state.canGoForward ? [item("Forward", () => send({ type: "history", delta: 1 }))] : []),
     item(state.desktop ? "Mobile site" : "Desktop site", () => send({ type: "desktop", on: !state.desktop })),
+    item("Paste", paste),
+    item(meter.on ? "Hide speed" : "Show speed", () => meter.toggle()),
     ...(install ? [item("Install as an app", install)] : []),
   ];
   open(rows.map((row) => element("div", { className: "row" }, row)));
@@ -121,8 +123,20 @@ export function showPicker(picker: Picker, send: Send): void {
   sheet.querySelector(".selected")?.scrollIntoView({ block: "center" });
 }
 
-export function showContext(target: ContextTarget, send: Send, toast: (text: string) => void): void {
-  const copy = (text: string) => () => void navigator.clipboard.writeText(text).then(() => toast("Copied"), () => toast("Could not copy"));
+const copier = (toast: (text: string) => void) => (text: string) => () =>
+  void navigator.clipboard.writeText(text).then(() => toast("Copied"), () => toast("Could not copy"));
+
+/** The page copied something, but the phone wants a tap for it. */
+export function showCopied(text: string, toast: (text: string) => void): void {
+  open([
+    heading("The page copied this"),
+    element("p", {}, text.length > 300 ? `${text.slice(0, 300)}…` : text),
+    actions(element("button", { className: "primary", onclick: choose(copier(toast)(text)) }, "Copy to this phone")),
+  ]);
+}
+
+export function showContext(target: ContextTarget, send: Send, toast: (text: string) => void, paste: () => void): void {
+  const copy = copier(toast);
   const rows = [
     ...(target.link
       ? [
@@ -132,9 +146,10 @@ export function showContext(target: ContextTarget, send: Send, toast: (text: str
       : []),
     ...(target.image ? [item("Open image in new tab", () => send({ type: "newTab", url: target.image }))] : []),
     ...(target.selection ? [item("Copy text", copy(target.selection))] : []),
+    ...(target.editable ? [item("Paste", paste)] : []),
   ];
   const title = target.link || target.image || target.selection.slice(0, 120);
-  open([heading(title), ...rows.map((row) => element("div", { className: "row" }, row))]);
+  open([...(title ? [heading(title)] : []), ...rows.map((row) => element("div", { className: "row" }, row))]);
 }
 
 export function showDialog(dialog: { id: string; kind: string; message: string; defaultText: string }, send: Send): void {

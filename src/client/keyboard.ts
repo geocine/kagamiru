@@ -26,6 +26,14 @@ export class Keyboard {
     this.#input = input;
     this.#send = send;
     input.addEventListener("input", () => this.#sync());
+    input.addEventListener("paste", (event) => {
+      const text = event.clipboardData?.getData("text/plain");
+      if (!text) return;
+      // This field has a single line, and would drop the line breaks.
+      event.preventDefault();
+      this.#send({ type: "paste", text });
+      this.#reset();
+    });
     input.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== "Tab") return;
       event.preventDefault();

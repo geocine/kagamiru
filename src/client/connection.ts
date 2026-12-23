@@ -7,6 +7,18 @@ type Handlers = {
   status: (text: string, action?: { label: string; run: () => void }) => void;
 };
 
+type VideoStats = { type: string; kind?: string; framesDecoded: number; bytesReceived: number; packetsReceived: number; packetsLost: number };
+export type Speed = {
+  /** To the PC and back, the way touches go. Null until it is known. */
+  pingMs: number | null;
+  fps: number;
+  bitsPerSecond: number;
+  /** Share of the video that got lost on the way, from 0 to 1. */
+  loss: number;
+  /** Pictures rather than video. */
+  pictures: boolean;
+};
+
 const WEBRTC_TIMEOUT_MS = 8_000;
 /** WebRTC often finds its way back by itself after a short gap. */
 const DISCONNECTED_MS = 4_000;
@@ -49,6 +61,11 @@ export class Connection {
   #signals = Promise.resolve();
   #drawing = false;
   #nextFrame: Blob | null = null;
+  /** When each ping that waits for its pong was sent. They come back in order. */
+  #pings: number[] = [];
+  #pingMs: number | null = null;
+  #pictures = { framesDecoded: 0, bytesReceived: 0, packetsReceived: 0, packetsLost: 0 };
+  #measured: { at: number; source: unknown; counts: Omit<VideoStats, "type" | "kind"> } | null = null;
   readonly forceJpeg = new URLSearchParams(location.search).get("transport") === "jpeg";
 
   constructor(video: HTMLVideoElement, canvas: HTMLCanvasElement, handlers: Handlers) {
@@ -70,7 +87,7 @@ export class Connection {
     setInterval(() => {
       if (!isVisible() || !this.#socket) return;
       if (Date.now() > this.#deadline) this.connect();
-      else this.send({ type: "ping" });
+      else this.ping();
     }, PING_MS);
   }
 
@@ -80,7 +97,7 @@ export class Connection {
     if (this.#socket?.readyState === WebSocket.CONNECTING && Date.now() < this.#deadline) return;
     if (this.#socket?.readyState !== WebSocket.OPEN) return this.connect();
     const socket = this.#socket;
-    this.send({ type: "ping" });
+    this.ping();
     this.#deadline = Date.now() + DOUBT_MS;
     setTimeout(() => socket === this.#socket && isVisible() && Date.now() >= this.#deadline && this.connect(), DOUBT_MS + 50);
     // A better network may carry real video again.
@@ -92,6 +109,8 @@ export class Connection {
     this.#socket?.close();
     this.#closePeer();
     this.#replaced = false;
+    this.#pings = [];
+    this.#pingMs = null;
     this.#deadline = Date.now() + SILENCE_MS;
     this.#handlers.status("Connecting…");
     // With the size, so that Chrome, if it has to start, loads its tabs for this screen.
@@ -111,6 +130,8 @@ export class Connection {
       this.#deadline = Date.now() + SILENCE_MS;
       if (data instanceof Blob) {
         this.send({ type: "frame" });
+        this.#pictures.framesDecoded++;
+        this.#pictures.bytesReceived += data.size;
         return void this.#draw(data);
       }
       const message = JSON.parse(data) as ServerMessage;
@@ -128,7 +149,8 @@ export class Connection {
       else if (message.type === "replaced") this.#replaced = true;
       else if (message.type === "closed") stopped = true;
       else if (message.type === "noVideo") this.#stream("jpeg");
-      else if (message.type !== "pong") this.#handlers.message(message);
+      else if (message.type === "pong") this.#pingMs = performance.now() - this.#pings.shift()!;
+      else this.#handlers.message(message);
     };
     socket.onclose = async () => {
       if (socket !== this.#socket) return;
@@ -145,6 +167,37 @@ export class Connection {
 
   send(message: ClientMessage): void {
     if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(JSON.stringify(message));
+  }
+
+  ping(): void {
+    if (this.#socket?.readyState !== WebSocket.OPEN) return;
+    this.#pings.push(performance.now());
+    this.send({ type: "ping" });
+  }
+
+  /** Since the last call. Null for the first one of a connection. */
+  async speed(): Promise<Speed | null> {
+    const pictures = !this.#canvas.hidden;
+    const source = pictures ? this.#pictures : this.#peer;
+    const at = performance.now();
+    const reports = source instanceof RTCPeerConnection ? [...((await source.getStats()) as unknown as Map<string, VideoStats>).values()] : [];
+    const video = pictures ? this.#pictures : reports.find(({ type, kind }) => type === "inbound-rtp" && kind === "video");
+    const before = this.#measured;
+    if (!video) return (this.#measured = null);
+    const { framesDecoded, bytesReceived, packetsReceived, packetsLost } = video;
+    const counts = { framesDecoded, bytesReceived, packetsReceived, packetsLost };
+    this.#measured = { at, source, counts };
+    if (!before || before.source !== source || at <= before.at) return null;
+    const seconds = (at - before.at) / 1_000;
+    // A packet that comes after all lowers the count again.
+    const lost = Math.max(0, packetsLost - before.counts.packetsLost);
+    return {
+      pingMs: this.#pingMs,
+      fps: (framesDecoded - before.counts.framesDecoded) / seconds,
+      bitsPerSecond: ((bytesReceived - before.counts.bytesReceived) * 8) / seconds,
+      loss: lost / Math.max(1, lost + packetsReceived - before.counts.packetsReceived),
+      pictures,
+    };
   }
 
   #stream(transport: "webrtc" | "jpeg"): void {

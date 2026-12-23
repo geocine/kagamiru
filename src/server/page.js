@@ -86,16 +86,55 @@
   // Chrome's own control, for someone at the PC while no phone is connected.
   globalThis.kagamiruOpen = (id) => pickers.get(id)?.showPicker();
 
+  const selected = (element) =>
+    (element instanceof HTMLInputElement && element.type !== "password") || element instanceof HTMLTextAreaElement
+      ? element.value.slice(element.selectionStart ?? 0, element.selectionEnd ?? 0)
+      : String(getSelection());
+  const copied = (text) => text && text.length <= 1_000_000 && report({ type: "copy", text });
+  for (const type of ["copy", "cut"]) {
+    let text = null;
+    addEventListener(type, (event) => {
+      if (!event.isTrusted) return;
+      text = selected(origin(event));
+      // Once the page has had its say, which may keep the event from getting back here.
+      setTimeout(() => (copied(text), (text = null)));
+    }, true);
+    addEventListener(type, (event) => {
+      if (event.isTrusted && event.defaultPrevented) text = event.clipboardData.getData("text/plain");
+    });
+  }
+  // From the script in the page's own world, which sees navigator.clipboard being used.
+  addEventListener("__COPIED__", (event) => typeof event.detail === "string" && copied(event.detail));
+
+  /** As if pasted here, for editors that handle that themselves. False if the text is still to be typed. */
+  globalThis.kagamiruPaste = (text) => {
+    let element = document.activeElement;
+    while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+    if (!element) return false;
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", text);
+    return !element.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true, composed: true }));
+  };
+
   // Bubble phase on purpose: a site with its own menu cancels the event first, and keeps it.
   addEventListener("contextmenu", (event) => {
     if (!event.isTrusted || event.defaultPrevented) return;
     event.preventDefault();
     const path = event.composedPath().filter((node) => node instanceof Element);
+    const [element] = path;
+    const field = editable(element);
+    const link = path.find((node) => node instanceof HTMLAnchorElement && node.href);
+    const isImage = element instanceof HTMLImageElement;
+    // There are no handles to select with, so it is the whole paragraph.
+    if (!field && !link && !isImage && [...element.childNodes].some((node) => node instanceof Text && node.data.trim()))
+      getSelection().selectAllChildren(path.find((node) => getComputedStyle(node).display !== "inline") ?? element);
     const target = {
-      link: path.find((node) => node instanceof HTMLAnchorElement && node.href)?.href ?? "",
-      image: path[0] instanceof HTMLImageElement ? path[0].currentSrc : "",
-      selection: String(getSelection()).slice(0, 10_000),
+      link: link?.href ?? "",
+      image: isImage ? element.currentSrc : "",
+      selection: ((link ? link.innerText : selected(element)) || (field && element.type !== "password" && (element.value ?? element.innerText)) || "").slice(0, 100_000),
+      editable: field,
     };
-    if (target.link || target.image || target.selection) report({ type: "context", target });
+    if (field && !element.matches(":focus, :focus *")) element.focus();
+    if (target.link || target.image || target.selection || target.editable) report({ type: "context", target });
   });
 })();

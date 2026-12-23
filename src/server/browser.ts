@@ -14,6 +14,7 @@ export const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
 const DESKTOP_WIDTH = 1280;
 const WORLD = "kagamiru";
 const TAP_MS = 500;
+const HOLD_MS = 500;
 const TAP_SLOP = 12;
 const TITLE_POLL_MS = 1_500;
 const AWAY = -20_000;
@@ -21,7 +22,26 @@ const PROFILE_WAIT_MS = 10_000;
 const PAGE_CHECK_MS = 8_000;
 /** Unanswered checks in a row, each of 15 seconds, before Chrome counts as stuck. */
 const MAX_SILENCE = 3;
-const PAGE_SCRIPT = readFileSync(join(import.meta.dirname, "page.js"), "utf8");
+/** Event by which the page's world tells ours what was copied. No page can know its name beforehand. */
+const COPIED = randomUUID();
+const PAGE_SCRIPT = readFileSync(join(import.meta.dirname, "page.js"), "utf8").replace("__COPIED__", COPIED);
+/** Runs in the page's own world, as only there navigator.clipboard is seen being used. */
+const TELL_COPIED = `(() => {
+  const { prototype } = globalThis.Clipboard ?? {};
+  if (!prototype) return;
+  const tell = (detail) => dispatchEvent(new CustomEvent("${COPIED}", { detail }));
+  const watch = (name, read) => (prototype[name] = new Proxy(prototype[name], {
+    apply(target, self, args) {
+      const result = Reflect.apply(target, self, args);
+      result.then(() => read(args[0])).then(tell).catch(() => {});
+      return result;
+    },
+  }));
+  watch("writeText", String);
+  watch("write", async (items) => {
+    for (const item of items) if (item.types.includes("text/plain")) return (await item.getType("text/plain")).text();
+  });
+})()`;
 /**
  * These open a window on the PC that a phone can neither see nor answer. Sites check for them, as Firefox and Safari
  * have none, and then use an ordinary file field or download, which do work from a phone.
@@ -102,17 +122,25 @@ export class Browser extends EventEmitter {
   #screencast = false;
   #mobileAgent: object = {};
   #picker: { session: string; contextId: number } | null = null;
+  /** Where the field with the focus is. */
+  #focused: { session: string; contextId: number } | null = null;
   #prompts = new Map<string, Prompt>();
-  #downloads = new Set<string>();
+  /** Names of those on their way, by id. */
+  #downloads = new Map<string, string>();
   #shown = false;
   #restored = new Set<string>();
   #fitted = "";
   #awayWindows = new Set<number>();
   #exited: Promise<void>;
   #touches: Promise<void> = Promise.resolve();
+  #placing = new WeakMap<Page, NodeJS.Timeout>();
   #checking = false;
   /** The page that has fingers on it. */
   #touching: string | null = null;
+  /** A finger that stays where it is. Chrome on a PC takes that for a tap, so it is told here. */
+  #hold: { timer: NodeJS.Timeout; at: TouchPoint } | null = null;
+  /** The finger brought up a menu on the phone, so the page gets no more of it. */
+  #spent = false;
   #tap: { at: number; point: TouchPoint; inFrame: Promise<boolean> } | null = null;
 
   private constructor(process: ChildProcess) {
@@ -149,12 +177,16 @@ export class Browser extends EventEmitter {
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
         "--disable-background-timer-throttling",
-        "--disable-features=CalculateNativeWinOcclusion",
+        "--disable-features=CalculateNativeWinOcclusion,BackForwardCache",
         // The debugging pipe makes Chrome tell sites a robot is in control (navigator.webdriver).
         // A person is, and sign-in pages turn robots away.
         "--disable-blink-features=AutomationControlled",
         "--window-size=1100,900",
         `--window-position=${AWAY},0`,
+        // While it streams a tab, Chrome draws it at twice this, so at the phone's own scale. See #setSize.
+        ...(viewport ? [`--force-device-scale-factor=${viewport.dpr / 2}`] : []),
+        // Has the phone show each frame at once, as game streaming does, rather than hold it back to even out the network.
+        "--force-fieldtrials=WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/",
         ...extraArgs,
       ],
       // Hides Chrome's first window, not just consoles. It starts whenever a phone connects, and must not appear
@@ -287,7 +319,8 @@ export class Browser extends EventEmitter {
       await this.#setBounds(windowId, { left: 80, top: 80 }).catch(() => {});
       // To Chrome a hidden window is already "normal", so only a change of state makes it appear.
       await this.#setBounds(windowId, { windowState: "minimized" }).catch(() => {});
-      await this.#setBounds(windowId, { windowState: "normal" }).catch(() => {});
+      // Filling the screen, as at the phone's scale the window can be larger than it.
+      await this.#setBounds(windowId, { windowState: "maximized" }).catch(() => {});
     }
     this.#awayWindows.clear();
     if (!this.#activeId) return;
@@ -385,7 +418,7 @@ export class Browser extends EventEmitter {
     switch (message.type) {
       case "desktop":
         page.desktop = message.on;
-        await this.#emulate(page);
+        await this.#emulateAll();
         this.#pushState();
         this.emit("capture");
         return this.#askAgain(page);
@@ -393,6 +426,13 @@ export class Browser extends EventEmitter {
         return this.#touch(page, message.phase, message.points.map((point) => this.#toPage(page, point)));
       case "text":
         return this.#type(message.text, send);
+      case "paste": {
+        const { session, contextId } = this.#focused ?? {};
+        const expression = `kagamiruPaste(${JSON.stringify(message.text)})`;
+        const pasted = session && (await this.#cdp.send("Runtime.evaluate", { expression, contextId, userGesture: true }, session).catch(() => null));
+        if (!pasted?.result?.value) await send("Input.insertText", { text: message.text });
+        return;
+      }
       case "key": {
         const code = { key: message.key, code: message.key, windowsVirtualKeyCode: KEYS[message.key] };
         for (let i = 0; i < Math.min(message.count ?? 1, 1000); i++) {
@@ -521,6 +561,22 @@ export class Browser extends EventEmitter {
     const at = Date.now();
     const send = (method: string, params: object) => void this.#cdp.send(method, params, page.session).catch(() => {});
     this.#touching = points.length ? page.session : null;
+    if (phase === "touchStart" && points.length === 1) this.#spent = false;
+    if (this.#spent) return this.#touches;
+    const [finger] = points;
+    if (phase !== "touchMove" || !this.#hold || !finger || Math.hypot(finger.x - this.#hold.at.x, finger.y - this.#hold.at.y) > TAP_SLOP) {
+      clearTimeout(this.#hold?.timer);
+      this.#hold = null;
+    }
+    if (phase === "touchStart" && finger && points.length === 1) {
+      // Leads to a contextmenu event, which page.js answers with a "context" message if there is something to offer.
+      const click = { x: finger.x, y: finger.y, button: "right", clickCount: 1 };
+      const timer = setTimeout(() => {
+        send("Input.dispatchMouseEvent", { type: "mousePressed", ...click });
+        send("Input.dispatchMouseEvent", { type: "mouseReleased", ...click });
+      }, HOLD_MS);
+      this.#hold = { timer, at: finger };
+    }
     this.#touches = this.#touches.then(async () => {
       const [first] = points;
       if (phase === "touchStart") {
@@ -547,6 +603,8 @@ export class Browser extends EventEmitter {
 
   /** Lifts fingers whose phone or tab is gone. Chrome would take the next tap for one more finger. */
   releaseTouch(): void {
+    clearTimeout(this.#hold?.timer);
+    this.#hold = null;
     const session = this.#touching;
     this.#touching = null;
     if (!session) return;
@@ -614,6 +672,7 @@ export class Browser extends EventEmitter {
     this.releaseTouch();
     if (this.#screencast) void this.#activeSend("Page.stopScreencast");
     this.#activeId = id;
+    this.#focused = null;
     this.#message({ type: "focus", field: null });
     this.#pushState();
     void this.#refreshHistory(this.#active!);
@@ -634,10 +693,9 @@ export class Browser extends EventEmitter {
 
   /** Done once the page in front is. Others follow, as one that is busy would hold up the picture. */
   async #emulateAll(): Promise<void> {
-    const enabled = this.#viewport !== null;
     const pages = [...this.#pages.values()].map((page) => ({ page, done: this.#emulate(page).catch(() => {}) }));
     for (const [session, page] of this.#owners)
-      if (session !== page.session) void this.#cdp.send("Page.setInterceptFileChooserDialog", { enabled }, session).catch(() => {});
+      if (session !== page.session) void this.#emulateFrame(session, page).catch(() => {});
     await pages.find(({ page }) => page.id === this.#activeId)?.done;
   }
 
@@ -650,12 +708,41 @@ export class Browser extends EventEmitter {
     if (page) await this.#setSize(page);
   }
 
-  async #setSize({ session, desktop }: Page): Promise<void> {
+  /**
+   * Leaves the scale (0) to Chrome. One set here would apply to the page but not to frames of other sites inside it,
+   * which would then fill only a part of their place.
+   */
+  async #setSize({ session, desktop }: Page, zoom = 1): Promise<void> {
     if (!this.#viewport) return;
-    const { width, height, dpr } = this.#viewport;
+    const { width, height } = this.#viewport;
     const scale = desktop ? DESKTOP_WIDTH / width : 1;
-    const size = { width: Math.round(width * scale), height: Math.round(height * scale), deviceScaleFactor: dpr / scale };
-    await this.#cdp.send("Emulation.setDeviceMetricsOverride", { ...size, mobile: !desktop }, session);
+    const size = { width: Math.round(width * scale), height: Math.round(height * scale), deviceScaleFactor: 0 };
+    await this.#cdp.send("Emulation.setDeviceMetricsOverride", { ...size, scale: zoom, mobile: !desktop }, session);
+  }
+
+  /**
+   * Chrome now and then misses where a new frame of another site is, and gives its touches to the page around it until
+   * something moves. So everything moves by a hair and back, which the page itself does not notice.
+   */
+  #placeFrames(page: Page): void {
+    clearTimeout(this.#placing.get(page));
+    const place = async (again: boolean) => {
+      await this.#setSize(page, 0.998);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await this.#setSize(page);
+      if (again) this.#placing.set(page, setTimeout(run, 1_000, false));
+    };
+    const run = (again: boolean) => void place(again).catch(() => {});
+    this.#placing.set(page, setTimeout(run, 200, true));
+  }
+
+  /** A frame of another site has a session of its own, and settings that do not come from its page. */
+  async #emulateFrame(session: string, { desktop }: Page): Promise<void> {
+    const enabled = this.#viewport !== null;
+    await Promise.all([
+      this.#cdp.send("Page.setInterceptFileChooserDialog", { enabled }, session),
+      this.#cdp.send("Emulation.setScrollbarsHidden", { hidden: enabled && !desktop }, session),
+    ]);
   }
 
   async #emulate(page: Page): Promise<void> {
@@ -721,6 +808,7 @@ export class Browser extends EventEmitter {
     this.once("exit", () => clearInterval(titles));
     const loading = (value: boolean) => (event: any, session: string) => {
       const page = this.#owners.get(session);
+      if (page && page.session !== session && !value) this.#placeFrames(page);
       if (!page || page.session !== session || event.frameId !== page.id || page.loading === value) return;
       page.loading = value;
       if (value) page.crashed = page.hung = false;
@@ -763,6 +851,11 @@ export class Browser extends EventEmitter {
         return;
       }
       if (!this.#isActive(session)) return;
+      if (message.type === "context" && this.#touching) {
+        this.releaseTouch();
+        this.#spent = true;
+      }
+      if (message.type === "focus") this.#focused = message.field && { session, contextId: executionContextId };
       if (message.type === "picker") this.#picker = { session, contextId: executionContextId };
       this.#message(message);
     });
@@ -806,12 +899,16 @@ export class Browser extends EventEmitter {
       this.#ask({ session, input, address, message: { type: "file", id: randomUUID(), multiple: mode === "selectMultiple", accept, turn: 0 } });
     });
     cdp.on("Browser.downloadWillBegin", ({ guid, suggestedFilename }) => {
-      this.#downloads.add(guid);
-      this.#toast(`Downloading ${suggestedFilename} to the PC`);
+      this.#downloads.set(guid, suggestedFilename);
+      this.#toast(`Downloading ${suggestedFilename}…`);
     });
-    cdp.on("Browser.downloadProgress", ({ guid, state }) => {
-      if (state !== "inProgress") this.#downloads.delete(guid);
-      if (state === "completed") this.#toast("Download finished on the PC");
+    cdp.on("Browser.downloadProgress", ({ guid, state, filePath }) => {
+      const name = this.#downloads.get(guid);
+      if (state === "inProgress" || name === undefined) return;
+      this.#downloads.delete(guid);
+      if (state === "canceled") this.#toast(`${name} was not downloaded`);
+      else if (filePath) this.emit("download", guid, filePath);
+      else this.#toast(`${name} is on the PC`);
     });
     cdp.on("Page.screencastFrame", ({ data, sessionId }, session: string) => {
       // Chrome sends the next frame once this one is acknowledged, so a slow link gets fewer, not older, frames.
@@ -861,8 +958,9 @@ export class Browser extends EventEmitter {
         filter: [{ type: "iframe" }],
       }),
       send("Page.addScriptToEvaluateOnNewDocument", { source: NO_FILE_PICKERS, runImmediately: true }),
+      send("Page.addScriptToEvaluateOnNewDocument", { source: TELL_COPIED, runImmediately: true }),
       ...(isPage && this.#viewport ? [this.#emulate(page)] : []),
-      ...(isPage ? [] : [send("Page.setInterceptFileChooserDialog", { enabled: this.#viewport !== null })]),
+      ...(isPage ? [] : [this.#emulateFrame(sessionId, page)]),
       send("Runtime.runIfWaitingForDebugger"),
     ]);
     if (isPage) {

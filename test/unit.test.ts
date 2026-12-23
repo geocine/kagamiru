@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { diff } from "../src/client/keyboard.ts";
+import { describe } from "../src/client/meter.ts";
 import { Auth, PAIRING_TTL_MS, SESSION_TTL_MS } from "../src/server/auth.ts";
 import { fromPc, fromPhone } from "../src/server/ice.ts";
 import { lockHolder, takeLock } from "../src/server/lock.ts";
 import { taskXml } from "../src/server/service.ts";
-import { isTailnetAddress, serveTarget } from "../src/server/tailscale.ts";
+import { isTailnetAddress, relayTo, serveTarget } from "../src/server/tailscale.ts";
 import { resolveAddress } from "../src/server/url.ts";
 
 const authAt = (clock: { now: number }) =>
@@ -21,6 +22,21 @@ test("a pairing code works once, however it is typed", () => {
   assert.ok(token);
   assert.equal(auth.authenticate(token)?.label, "Phone");
   assert.equal(auth.redeem(code, "Other"), null);
+});
+
+test("the speed line says what matters", () => {
+  const speed = { pingMs: 41.6, fps: 59.7, bitsPerSecond: 3_140_000, loss: 0, pictures: false };
+  assert.equal(describe(speed), "42 ms · 60 fps · 3.1 Mb/s");
+  assert.equal(describe({ pingMs: null, fps: 0, bitsPerSecond: 0, loss: 0.021, pictures: true }), "… ms · still · 0.0 Mb/s · 2.1% lost · pictures");
+});
+
+test("the way to the phone is direct, through a relay, or unknown", () => {
+  const status = (peer: object) => ({ Peer: { key: { TailscaleIPs: ["100.64.0.2"], Active: true, Relay: "sin", CurAddr: "", PeerRelay: "", ...peer } } });
+  assert.equal(relayTo(status({ CurAddr: "192.0.2.1:41641" }), "100.64.0.2"), null);
+  assert.equal(relayTo(status({}), "100.64.0.2"), "sin");
+  assert.equal(relayTo(status({ PeerRelay: "192.0.2.9:7777:vni:1" }), "100.64.0.2"), "of yours");
+  assert.equal(relayTo(status({ Active: false }), "100.64.0.2"), undefined);
+  assert.equal(relayTo(status({}), "100.64.0.3"), undefined);
 });
 
 test("codes and sessions expire, and revoking ends a session", () => {

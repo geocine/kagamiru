@@ -10,6 +10,9 @@
 - **Stay signed in:** logins and tabs live on the PC, not the phone
 - **Browse as your PC:** websites see its IP address, wherever you are
 - **Fits the phone:** mobile or desktop sites, pinch to zoom, sound
+- **Uploads and downloads:** send photos and files from the phone, save downloads to it
+- **Clipboard:** copy on one, paste on the other
+- **Speed:** adapts to slow networks, with an optional latency and fps overlay
 - **Private:** runs over your own [Tailscale](https://tailscale.com) network
 
 ## Install

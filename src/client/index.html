@@ -40,6 +40,7 @@
           <p>This page has stopped working</p>
           <button>Load it again</button>
         </section>
+        <div id="meter" hidden></div>
         <div id="status" role="status"><span></span><button hidden></button></div>
       </div>
       <input id="ime" aria-label="Text for the page" autocomplete="off" />
@@ -54,6 +55,11 @@
       </nav>
     </div>
 
+    <div id="download" role="status" hidden>
+      <p><span></span><small></small></p>
+      <button class="primary">Save to phone</button>
+      <button aria-label="Do not save">✕</button>
+    </div>
     <dialog id="sheet"></dialog>
     <div id="toast" role="status"></div>
     <script type="module" src="./main.ts"></script>

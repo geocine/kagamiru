@@ -9,8 +9,26 @@ const PACE_MS = 250;
 const SETTLE_MS = 1_200;
 /** Below this many bits per second, sharp pictures of a page that scrolls would come too seldom. */
 const SLOW_LINK = 4_000_000;
+/** Up to how many bits per second, how much smaller the picture of a page that scrolls is, and how many a second. */
+const STEPS = [
+  { below: 500_000, shrink: 4, fps: 15 },
+  { below: 1_000_000, shrink: 3, fps: 25 },
+  { below: 2_000_000, shrink: 2.5, fps: 60 },
+  { below: SLOW_LINK, shrink: 1.5, fps: 60 },
+  { below: Infinity, shrink: 1, fps: 60 },
+];
+/** Room there must be beyond a step to take the one above it, so that it does not go up and down. */
+const MARGIN = 1.25;
+/** How soon to see whether a link that got much slower has recovered. Each time that it has not, twice as long. */
+const PROBE_MS = 3_000;
+const SETTLED_MS = 5_000;
+/** Until then the first guess, which is often far too low, is tried as well. */
+const YOUNG_MS = 15_000;
+const MAX_PROBE_MS = 8_000;
 let peer = null;
 let peerId = 0;
+/** What the phone answered, to be able to ask WebRTC to look for more room. */
+let answer = null;
 /** Whether the phone still waits for a new connection. Outlives a start that another one overtakes. */
 let restart = false;
 let stream = null;
@@ -73,6 +91,7 @@ async function start(command, mine) {
   }
 
   peer?.close();
+  answer = null;
   const current = (peer = new RTCPeerConnection());
   const id = ++peerId;
   current.onicecandidate = ({ candidate }) =>
@@ -96,26 +115,54 @@ async function start(command, mine) {
 /** On a slow link a page that moves becomes softer rather than jerky, and sharp again once it stops. */
 function pace(current, sender) {
   let frames = 0;
-  let quick = false;
+  let step = STEPS.at(-1);
   let movedAt = 0;
+  const startedAt = Date.now();
+  let limit = MAX_BITRATE / 1_000;
+  /** The most this connection has carried, once past its first guesses. */
+  let best = 0;
+  let rate = 0;
+  let probed = { at: Date.now(), rate: 0, wait: PROBE_MS };
   const timer = setInterval(async () => {
     if (current !== peer) return clearInterval(timer);
-    let slow = false;
     for (const report of (await sender.getStats()).values()) {
       if (report.type === "media-source") {
         if (report.frames - frames >= 3) movedAt = Date.now();
         frames = report.frames;
-      } else if (report.type === "outbound-rtp") slow = report.targetBitrate < SLOW_LINK;
+      } else if (report.type === "outbound-rtp") rate = report.targetBitrate;
     }
-    // Once quick it stays so until the page stops, even if the link seems to have room.
+    const slow = rate < SLOW_LINK;
+    if (Date.now() - startedAt > SETTLED_MS) best = Math.max(best, rate);
+    const young = Date.now() - startedAt < YOUNG_MS;
+    if (slow && (young || rate < best / 2) && answer && Date.now() - probed.at > probed.wait) {
+      const helped = rate > probed.rate * 1.2;
+      probed = { at: Date.now(), rate, wait: helped ? PROBE_MS : Math.min(probed.wait * 2, MAX_PROBE_MS) };
+      queue = queue.then(() => current === peer && probe(current, ++limit)).catch(() => {});
+    }
     const moving = Date.now() - movedAt < SETTLE_MS;
-    if (quick === (moving && (slow || quick)) || !sender.track) return;
-    quick = !quick;
-    sender.track.contentHint = quick ? "motion" : "detail";
+    const fitting = (room) => STEPS.find(({ below }) => room < below);
+    let next = moving ? fitting(rate) : STEPS.at(-1);
+    if (moving && next.shrink < step.shrink) next = [step, fitting(rate / MARGIN)].sort((a, b) => a.shrink - b.shrink)[0];
+    if (next === step || !sender.track) return;
+    step = next;
+    sender.track.contentHint = step.shrink > 1 ? "motion" : "detail";
+    // Never left to WebRTC (degradationPreference): it asks the capture for a smaller picture, and Chrome then draws
+    // the page itself at another scale, back and forth many times a second.
     const parameters = sender.getParameters();
-    parameters.degradationPreference = quick ? "balanced" : "maintain-resolution";
+    parameters.encodings[0].scaleResolutionDownBy = step.shrink;
+    parameters.encodings[0].maxFramerate = step.fps;
     await sender.setParameters(parameters).catch(() => {});
   }, PACE_MS);
+}
+
+/**
+ * After a dip WebRTC finds its way back up very slowly, and the picture stays small for a minute. Being allowed more
+ * than before makes it try out at once how much gets through. The phone does not take part in this.
+ */
+async function probe(current, limit) {
+  await current.setLocalDescription();
+  const sdp = answer.sdp.replace(/^(m=video .*\r\n(?:c=.*\r\n)?)/m, `$1b=AS:${limit}\r\n`);
+  await current.setRemoteDescription({ type: "answer", sdp });
 }
 
 async function signal(id, { description, candidate }) {
@@ -124,6 +171,7 @@ async function signal(id, { description, candidate }) {
     // Start sharp instead of ramping up from WebRTC's 300 kbit/s default.
     const sdp = description.sdp.replace(/^a=fmtp:(\d+) (?!apt=)(.*level-asymmetry.*)$/gm, "$&;x-google-start-bitrate=6000");
     await peer.setRemoteDescription({ type: description.type, sdp });
+    answer = { sdp };
   } else if (candidate) {
     await peer.addIceCandidate(candidate).catch(() => {});
   }

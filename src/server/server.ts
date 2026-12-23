@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { basename, extname, join, normalize, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -10,7 +10,7 @@ import { Browser, EXTENSION_ORIGIN } from "./browser.ts";
 import { PROJECT_ROOT } from "./config.ts";
 import { fromPc, fromPhone } from "./ice.ts";
 import { BrowserLifecycle } from "./lifecycle.ts";
-import { isTailnetAddress } from "./tailscale.ts";
+import { isTailnetAddress, readRelay } from "./tailscale.ts";
 
 const COOKIE = "kagamiru_session";
 const DIST = join(PROJECT_ROOT, "dist");
@@ -104,6 +104,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         phone.frames.push(done);
         phone.socket.send(jpeg);
       });
+      browser.on("download", (id: string, path: string) => {
+        downloads.set(id, { path, seen: false });
+        tellDownloads();
+      });
       try {
         await browser.connectCapture(port, captureSecret);
       } catch (error) {
@@ -141,6 +145,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       setTimeout(() => resolve(false), 2_000);
       toCapture({ type: "audible" });
     });
+
+  /** Files that pages saved on this PC since it started. Only these can be fetched. */
+  const downloads = new Map<string, { path: string; seen: boolean }>();
+  function tellDownloads(): void {
+    const files = [...downloads].flatMap(([id, { path, seen }]) => {
+      const size = seen ? undefined : statSync(path, { throwIfNoEntry: false })?.size;
+      return size === undefined ? [] : [{ id, name: basename(path), size }];
+    });
+    toPhone({ type: "downloads", files });
+  }
 
   let turn = 0;
   const toPhone = (message: ServerMessage) =>
@@ -222,7 +236,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       .then((browser) => {
         watchIdle();
         // Tells the phone Chrome is up; it answers with its size, and the picture starts.
-        if (phone === mine) toPhone({ type: "state", state: browser.state });
+        if (phone !== mine) return;
+        toPhone({ type: "state", state: browser.state });
+        tellDownloads();
       })
       .catch((error) => {
         report(error);
@@ -244,6 +260,16 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       const message = parse<ClientMessage>(String(data));
       if (!message) return;
       if (message.type === "ping") return socket.send(JSON.stringify({ type: "pong" } satisfies ServerMessage));
+      if (message.type === "downloadSeen") {
+        const download = downloads.get(message.id);
+        if (download) download.seen = true;
+        return tellDownloads();
+      }
+      if (message.type === "path") {
+        const relay = address ? await readRelay(address).catch(() => undefined) : undefined;
+        if (phone === mine && relay !== undefined) toPhone({ type: "path", relay });
+        return;
+      }
       if (message.type === "frame") return mine.frames.shift()?.();
       if (message.type === "visible") {
         mine.visible = message.visible;
@@ -343,6 +369,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     }
 
     if (request.method !== "GET") return json(response, 405, { error: "Not allowed" });
+    if (url.pathname === "/api/download") {
+      if (!device(request)) return json(response, 401, { error: "Not paired" });
+      return sendFile(downloads.get(url.searchParams.get("id") ?? "")?.path, request, response);
+    }
     serveStatic(url.pathname, response);
   }
 
@@ -449,6 +479,35 @@ function serveStatic(pathname: string, response: ServerResponse): void {
     "X-Content-Type-Options": "nosniff",
   });
   response.end(readFileSync(path));
+}
+
+/** In parts if asked, as phones do to go on with a download after the network dropped. */
+async function sendFile(path: string | undefined, request: IncomingMessage, response: ServerResponse): Promise<void> {
+  const file = path === undefined ? undefined : statSync(path, { throwIfNoEntry: false });
+  if (!path || !file?.isFile()) return json(response, 404, { error: "That file is gone" });
+  const { size } = file;
+  const etag = `"${size}-${Math.round(file.mtimeMs)}"`;
+  const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? "");
+  const whole = !range || (request.headers["if-range"] ?? etag) !== etag;
+  const start = whole ? 0 : Number(range[1]);
+  const end = whole || !range[2] ? size - 1 : Math.min(Number(range[2]), size - 1);
+  if (!whole && start > end) {
+    response.writeHead(416, { "Content-Range": `bytes */${size}` });
+    return void response.end();
+  }
+  response.writeHead(whole ? 200 : 206, {
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(basename(path)).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)}`,
+    "Content-Length": end - start + 1,
+    "Accept-Ranges": "bytes",
+    ETag: etag,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    ...(whole ? {} : { "Content-Range": `bytes ${start}-${end}/${size}` }),
+  });
+  if (size === 0) return void response.end();
+  // The phone may stop it, or lose the network.
+  await pipeline(createReadStream(path, { start, end }), response).catch(() => response.destroy());
 }
 
 function json(response: ServerResponse, status: number, body: unknown): void {

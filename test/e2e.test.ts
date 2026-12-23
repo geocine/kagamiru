@@ -1,6 +1,6 @@
 // Drives a real Chrome through the real server, as a phone would. Uses a temporary profile.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,6 +34,10 @@ const site = createServer((request, response) => {
     response.setHeader("Access-Control-Allow-Credentials", "true");
     return void response.end(JSON.stringify(provider));
   }
+  if (request.url === "/report") {
+    response.setHeader("Content-Disposition", "attachment; filename*=UTF-8''r%C3%A9port%20(1).txt");
+    return void response.end("0123456789");
+  }
   response.setHeader("Content-Type", "text/html");
   const pages: Record<string, string> = {
     "/second": "<title>Second</title>",
@@ -60,6 +64,14 @@ const site = createServer((request, response) => {
         input.click();
       };
       onkeydown = () => { for (const end = Date.now() + 400; Date.now() < end; ); history.pushState(null, "", "/chat/second"); document.title = "Second chat"; };</script>`,
+    "/clipboard": `<title>Clipboard</title><style>* { margin: 0 } button, textarea, div { display: block; width: 100%; height: 100px }</style>
+      <button onclick="navigator.clipboard.writeText('by text')">1</button>
+      <button onclick="navigator.clipboard.write([new ClipboardItem({ 'text/plain': new Blob(['by item'], { type: 'text/plain' }) })])">2</button>
+      <button onclick="const area = document.createElement('textarea'); area.value = 'by command'; document.body.append(area); area.select();
+        area.oncopy = (event) => event.stopPropagation(); document.execCommand('copy'); area.remove()">3</button>
+      <textarea oninput="document.title = JSON.stringify(value)"></textarea>
+      <div contenteditable onpaste="event.preventDefault(); document.title = 'Editor ' + JSON.stringify(event.clipboardData.getData('text/plain'))"></div>
+      <p style="height: 40px">Words <b>to</b> copy</p><a href="/second" style="display: block; height: 100px">Link</a>`,
     "/busy": `<title>Busy</title><body onclick="for (;;);"><p style="height: 400px">Text</p>`,
     "/framed-picture": `<style>* { margin: 0 } input { display: block; width: 100%; height: 200px }</style>
       <input type="file" accept=".png" onchange="parent.postMessage('Framed ' + files[0].name, '*')" />`,
@@ -150,6 +162,9 @@ async function connect(transport: "jpeg" | "webrtc" = "jpeg"): Promise<void> {
 before(async () => {
   await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
   siteUrl = `localhost:${(site.address() as { port: number }).port}`;
+  // Not into the Downloads folder of whoever runs this.
+  mkdirSync(join(stateDir, "profile", "Default"), { recursive: true });
+  writeFileSync(join(stateDir, "profile", "Default", "Preferences"), JSON.stringify({ download: { default_directory: join(stateDir, "downloads") } }));
   server = await startServer({ stateDir, port: 0, publicHost: null, chromeArgs: ["--window-position=-4000,0"], idleMs: IDLE_MS });
   origin = `http://localhost:${server.port}`;
   const response = await pair(server.auth.issueCode().code);
@@ -384,6 +399,64 @@ test("tapping a field asks for the keyboard", async () => {
   tap(443);
   assert.equal((await next("focus")).field?.kind, "text");
   send({ type: "text", text: "héllo" });
+});
+
+test("what a page copies reaches the phone, and what the phone pastes reaches the page", async () => {
+  send({ type: "newTab", url: `http://${siteUrl}/clipboard` });
+  await titled("Clipboard");
+  for (const [y, text] of [[50, "by text"], [150, "by item"], [250, "by command"]] as const) {
+    tap(y);
+    assert.equal((await next("copy")).text, text);
+  }
+  tap(350);
+  await next("focus");
+  send({ type: "paste", text: "one\ntwo" });
+  await titled(JSON.stringify("one\ntwo"));
+  tap(450);
+  await until("the editor", () => seen.some((message) => message.type === "focus" && message.field));
+  send({ type: "paste", text: "three\nfour" });
+  await titled(`Editor ${JSON.stringify("three\nfour")}`);
+  // Holding a finger there.
+  const hold = async (y: number) => {
+    seen = [];
+    send({ type: "touch", phase: "touchStart", points: [{ id: 0, x: 60, y }] });
+    const { target } = await next("context");
+    send({ type: "touch", phase: "touchEnd", points: [] });
+    return target;
+  };
+  assert.deepEqual(await hold(350), { link: "", image: "", selection: "one\ntwo", editable: true });
+  assert.deepEqual(await hold(510), { link: "", image: "", selection: "Words to copy", editable: false });
+  assert.deepEqual(await hold(560), { link: `http://${siteUrl}/second`, image: "", selection: "Link", editable: false });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.match(activeTab()!.url, /clipboard$/, "the link is not followed");
+  send({ type: "closeTab", id: activeTab()!.id });
+  await titled("Fixture");
+});
+
+test("a download can be fetched by the phone, whole or in part, also after reconnecting", async () => {
+  seen = [];
+  send({ type: "navigate", input: `http://${siteUrl}/report` });
+  const { files } = await until("the file", () =>
+    seen.find((message): message is Extract<ServerMessage, { type: "downloads" }> => message.type === "downloads" && message.files.length > 0),
+  );
+  assert.deepEqual(files.map(({ name, size }) => [name, size]), [["réport (1).txt", 10]]);
+  phone.terminate();
+  await connect();
+  const again = await next("downloads").catch(() => null);
+  assert.deepEqual(again?.files, files);
+  const fetchFile = (headers: Record<string, string>, id = files[0]!.id) => fetch(`${origin}/api/download?id=${id}`, { headers });
+  assert.equal((await fetchFile({})).status, 401);
+  assert.equal((await fetchFile({ cookie }, "../devices.json")).status, 404);
+  const whole = await fetchFile({ cookie });
+  assert.equal(whole.headers.get("content-disposition"), "attachment; filename*=UTF-8''r%C3%A9port%20%281%29.txt");
+  assert.equal(await whole.text(), "0123456789");
+  const rest = await fetchFile({ cookie, range: "bytes=4-", "if-range": whole.headers.get("etag")! });
+  assert.deepEqual([rest.status, rest.headers.get("content-range"), await rest.text()], [206, "bytes 4-9/10", "456789"]);
+  assert.equal((await fetchFile({ cookie, range: "bytes=4-", "if-range": '"old"' })).status, 200);
+  assert.equal((await fetchFile({ cookie, range: "bytes=10-" })).status, 416);
+  seen = [];
+  send({ type: "downloadSeen", id: files[0]!.id });
+  assert.deepEqual((await next("downloads")).files, []);
 });
 
 test("fields inside another site's frame work too", async () => {

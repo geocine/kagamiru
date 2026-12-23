@@ -29,6 +29,17 @@ export async function readTailnet(): Promise<Tailnet> {
   return { dnsName, addresses: status.Self.TailscaleIPs ?? [] };
 }
 
+/** The relay that traffic to this phone goes through, or null if it goes there directly. Undefined if nobody knows. */
+export function relayTo(status: any, address: string): string | null | undefined {
+  const peer = Object.values<any>(status?.Peer ?? {}).find(({ TailscaleIPs }) => TailscaleIPs?.includes(address));
+  // Between two that do not talk, Relay is only where they would begin.
+  if (!peer?.Active) return undefined;
+  if (peer.CurAddr) return null;
+  return peer.PeerRelay ? "of yours" : peer.Relay || undefined;
+}
+
+export const readRelay = async (address: string) => relayTo(JSON.parse(await tailscale("status", "--json")), address);
+
 /** The proxy target at the root of `servePort`, "other" for any other use of it, or null if free. */
 export function serveTarget(config: any, servePort: number): string | null {
   const web = Object.entries<any>(config?.Web ?? {}).find(([host]) => host.endsWith(`:${servePort}`));
