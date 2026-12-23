@@ -1,4 +1,8 @@
-# Kagamiru
+<p align="center">
+  <img src="docs/logo.svg" width="200" alt="A white cat climbing out of a flower-shaped mirror" />
+</p>
+<h1 align="center">Kagamiru</h1>
+<p align="center">鏡見る, "looking into the mirror"</p>
 
 Your PC's real Chrome, on your phone, over your own Tailscale network. See [PLAN.md](PLAN.md) for the design.
 
@@ -59,3 +63,8 @@ For the background service, set these as Windows user environment variables, sig
 
 `npm run check`, `npm test`, and `npm run test:e2e`, which drives a real Chrome with a temporary profile.
 Add `?transport=jpeg` to the address to try the fallback stream.
+
+## License
+
+Copyright (C) 2026 Aivan Monceller. [GPL-3.0-or-later](LICENSE): you may use, change and share Kagamiru, and if you
+distribute it, changed or not, you must pass on the source code under the same license.

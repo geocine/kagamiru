@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "description": "Your PC's real Chrome, streamed to your phone over Tailscale.",
+  "license": "GPL-3.0-or-later",
+  "repository": "github:geocine/kagamiru",
   "engines": {
     "node": ">=24"
   },

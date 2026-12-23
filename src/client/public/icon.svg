@@ -1,1 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="#14161f"/><circle cx="256" cy="226" r="118" fill="none" stroke="#ff6b57" stroke-width="22"/><path d="M196 226a60 60 0 0 1 60-60" fill="none" stroke="#eceef6" stroke-width="18" stroke-linecap="round"/><path d="M176 392h160M208 432h96" stroke="#eceef6" stroke-width="18" stroke-linecap="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<title>Kagamiru: a cat climbing out of a mirror</title>
+<defs>
+<linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6d7cff"/><stop offset="1" stop-color="#2b2458"/></linearGradient>
+<clipPath id="inside"><circle cx="256" cy="256" r="128"/></clipPath>
+</defs>
+<rect width="512" height="512" fill="#14161f"/>
+<g fill="#ff6b57"><circle cx="368.7" cy="302.7" r="58"/><circle cx="302.7" cy="368.7" r="58"/><circle cx="209.3" cy="368.7" r="58"/><circle cx="143.3" cy="302.7" r="58"/><circle cx="143.3" cy="209.3" r="58"/><circle cx="209.3" cy="143.3" r="58"/><circle cx="302.7" cy="143.3" r="58"/><circle cx="368.7" cy="209.3" r="58"/><circle cx="256" cy="256" r="146"/></g>
+<g fill="#ffd9a0"><circle cx="401.0" cy="316.1" r="7"/><circle cx="111.0" cy="316.1" r="7"/><circle cx="111.0" cy="195.9" r="7"/><circle cx="195.9" cy="111.0" r="7"/><circle cx="316.1" cy="111.0" r="7"/><circle cx="401.0" cy="195.9" r="7"/></g>
+<circle cx="256" cy="256" r="128" fill="url(#glass)"/>
+<g clip-path="url(#inside)">
+<path d="M150 210a120 120 0 0 1 70-66" fill="none" stroke="#fff" stroke-opacity=".75" stroke-width="13" stroke-linecap="round"/>
+<path d="M238 139h3" stroke="#fff" stroke-opacity=".75" stroke-width="13" stroke-linecap="round"/>
+<path d="M172 256 176 178q2-12 13-5l49 38h36l49-38q11-7 13 5l4 78q14 24 14 52 0 92-98 92t-98-92q0-28 14-52z" fill="#f4f1fb"/>
+<path d="m188 226 3-32 30 23zM324 226l-3-32-30 23z" fill="#ff9d8f"/>
+<ellipse cx="211" cy="286" rx="27" ry="31" fill="#fff"/><ellipse cx="214" cy="286" rx="22" ry="27" fill="#ffb347"/><ellipse cx="214" cy="287" rx="13" ry="21" fill="#14161f"/><circle cx="207" cy="275" r="8" fill="#fff"/><circle cx="221" cy="298" r="4" fill="#fff"/><ellipse cx="301" cy="286" rx="27" ry="31" fill="#fff"/><ellipse cx="298" cy="286" rx="22" ry="27" fill="#ffb347"/><ellipse cx="298" cy="287" rx="13" ry="21" fill="#14161f"/><circle cx="291" cy="275" r="8" fill="#fff"/><circle cx="305" cy="298" r="4" fill="#fff"/>
+<path d="M249 316h14l-7 8z" fill="#ff6b57" stroke="#ff6b57" stroke-width="4" stroke-linejoin="round"/>
+<path d="M242 333q7 7 14-3 7 10 14 3" fill="none" stroke="#14161f" stroke-width="5" stroke-linecap="round"/>
+<g fill="#ff9d8f" fill-opacity=".6"><ellipse cx="183" cy="323" rx="13" ry="7"/><ellipse cx="329" cy="323" rx="13" ry="7"/></g>
+</g>
+<rect x="171" y="352" width="58" height="66" rx="29" fill="#f4f1fb"/><path d="M191 398v12M209 398v12" stroke="#b9b3d6" stroke-width="5" stroke-linecap="round"/><rect x="283" y="352" width="58" height="66" rx="29" fill="#f4f1fb"/><path d="M303 398v12M321 398v12" stroke="#b9b3d6" stroke-width="5" stroke-linecap="round"/>
+</svg>
