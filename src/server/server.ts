@@ -180,6 +180,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     socket.on("message", (data) => {
       const event = JSON.parse(String(data)) as CaptureEvent;
       if (event.type === "audible") return audibleReply?.(event.audible);
+      if (event.type === "shown") return void chrome.current?.shown(event.targetId).catch(report);
       if (event.type === "error") {
         console.error(`Capture: ${event.message}`);
         if (event.noVideo) toPhone({ type: "noVideo" });

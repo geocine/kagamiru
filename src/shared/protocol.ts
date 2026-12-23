@@ -95,5 +95,7 @@ export type CaptureCommand =
 export type CaptureEvent =
   | { type: "signal"; peer: number; signal: Signal }
   | { type: "audible"; audible: boolean }
+  /** That tab is now the one in front in its window. */
+  | { type: "shown"; targetId: string }
   /** `noVideo` when the active tab could not be captured. */
   | { type: "error"; message: string; noVideo: boolean };

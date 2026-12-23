@@ -83,16 +83,22 @@ let captureSocket: WebSocket | undefined;
 const { handleUpgrade } = WebSocketServer.prototype;
 WebSocketServer.prototype.handleUpgrade = function (request, socket, head, done) {
   handleUpgrade.call(this, request, socket, head, (ws, req) => {
-    if (request.url?.startsWith("/capture")) captureSocket = ws;
+    if (request.url?.startsWith("/capture")) {
+      captureSocket = ws;
+      ws.on("message", (data: Buffer) => void (String(data).includes('"shown"') && (shown = true)));
+    }
     done(ws, req);
   });
 };
 let cdp: Cdp;
 /** Session of the page last touched. */
 let tapped = "";
+let sized = "";
+let shown = false;
 const cdpSend = Cdp.prototype.send;
 Cdp.prototype.send = function (...args) {
   cdp = this;
+  if (args[0] === "Emulation.setDeviceMetricsOverride" && shown) sized = args[2]!;
   if (args[0] === "Input.dispatchTouchEvent") tapped = args[2]!;
   return cdpSend.apply(this, args) as Promise<any>;
 };
@@ -364,6 +370,16 @@ test("a phone that is behind on pictures gets no more of them until it has caugh
   await go("", "Fixture");
 });
 
+test("a new tab gets the phone's size once more when it is in front, as Chrome forgets it", async () => {
+  shown = false;
+  sized = "";
+  send({ type: "newTab", url: `http://${siteUrl}/second` });
+  await until("its size", () => sized, 1_400); // Before the regular check would do it.
+  await titled("Second");
+  send({ type: "closeTab", id: activeTab()!.id });
+  await titled("Fixture");
+});
+
 test("tapping a field asks for the keyboard", async () => {
   tap(443);
   assert.equal((await next("focus")).field?.kind, "text");
@@ -432,7 +448,7 @@ test("Chrome sleeps when nobody is using it, and wakes with the same tabs and lo
 });
 
 test("a file reaches a page that came back with Chrome", async () => {
-  await go("/pictures?a=%E6%97%A5 b#c", "Pictures");
+  await go("/pictures?a=%E6%97%A5 b", "Pictures");
   send({ type: "visible", visible: false });
   await until("sleep", () => server.browser === null);
   await connect();

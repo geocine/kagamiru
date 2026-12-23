@@ -641,7 +641,25 @@ export class Browser extends EventEmitter {
     await pages.find(({ page }) => page.id === this.#activeId)?.done;
   }
 
-  async #emulate({ session, desktop }: Page): Promise<void> {
+  /**
+   * A tab that has not been in front yet, such as a new one or one from the last session, takes the size of its window
+   * when it first gets there, and forgets the phone's. The phone would then see the whole window.
+   */
+  async shown(id: string): Promise<void> {
+    const page = this.#pages.get(id);
+    if (page) await this.#setSize(page);
+  }
+
+  async #setSize({ session, desktop }: Page): Promise<void> {
+    if (!this.#viewport) return;
+    const { width, height, dpr } = this.#viewport;
+    const scale = desktop ? DESKTOP_WIDTH / width : 1;
+    const size = { width: Math.round(width * scale), height: Math.round(height * scale), deviceScaleFactor: dpr / scale };
+    await this.#cdp.send("Emulation.setDeviceMetricsOverride", { ...size, mobile: !desktop }, session);
+  }
+
+  async #emulate(page: Page): Promise<void> {
+    const { session, desktop } = page;
     const send = (method: string, params: object = {}) => this.#cdp.send(method, params, session);
     const viewport = this.#viewport;
     if (!viewport) {
@@ -655,14 +673,8 @@ export class Browser extends EventEmitter {
       ]);
       return;
     }
-    const scale = desktop ? DESKTOP_WIDTH / viewport.width : 1;
     await Promise.all([
-      send("Emulation.setDeviceMetricsOverride", {
-        width: Math.round(viewport.width * scale),
-        height: Math.round(viewport.height * scale),
-        deviceScaleFactor: viewport.dpr / scale,
-        mobile: !desktop,
-      }),
+      this.#setSize(page),
       send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }),
       send("Emulation.setScrollbarsHidden", { hidden: !desktop }),
       // Fields keep their caret and focus while another window is in front on the PC.
@@ -702,6 +714,9 @@ export class Browser extends EventEmitter {
       result?.targetInfos.forEach(updated);
       void this.#checkPage();
       if (this.#shown) await this.#refit().catch(() => {}); // Someone at the PC may have resized the window.
+      // Whatever else may cost the page its phone size. It cannot tell itself, and does not notice if nothing changes.
+      const page = this.#active;
+      if (page) void this.#setSize(page).catch(() => {});
     }, TITLE_POLL_MS);
     this.once("exit", () => clearInterval(titles));
     const loading = (value: boolean) => (event: any, session: string) => {

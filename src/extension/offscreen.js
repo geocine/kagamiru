@@ -32,6 +32,7 @@ function stop() {
 async function capture({ targetId, width, height }) {
   const { streamId, error } = await chrome.runtime.sendMessage({ targetId, capture: true });
   if (error) throw new Error(error);
+  send({ type: "shown", targetId });
   const source = { chromeMediaSource: "tab", chromeMediaSourceId: streamId };
   return navigator.mediaDevices.getUserMedia({
     audio: { mandatory: source },
@@ -133,7 +134,10 @@ const handlers = {
   stop,
   signal: (command) => signal(command.peer, command.signal),
   audible: async () => send({ type: "audible", ...(await chrome.runtime.sendMessage({ audible: true })) }),
-  activate: ({ targetId }) => chrome.runtime.sendMessage({ targetId, capture: false }),
+  activate: async ({ targetId }) => {
+    const { error } = await chrome.runtime.sendMessage({ targetId, capture: false });
+    if (!error) send({ type: "shown", targetId });
+  },
 };
 
 function run(command) {
