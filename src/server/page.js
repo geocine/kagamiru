@@ -20,11 +20,15 @@
   const describe = (element) => ({
     kind: element.type === "password" ? "password" : "text",
     inputMode: element.inputMode || { email: "email", tel: "tel", url: "url", number: "decimal", search: "search" }[element.type] || "text",
+    multiline: !(element instanceof HTMLInputElement),
     enterKeyHint: element.enterKeyHint || (element.type === "search" ? "search" : ""),
   });
 
+  let lastField = null;
   addEventListener("focusin", (event) => {
-    if (event.isTrusted && editable(origin(event))) report({ type: "focus", field: describe(origin(event)) });
+    if (!event.isTrusted || !editable(origin(event))) return;
+    lastField = origin(event);
+    report({ type: "focus", field: describe(lastField) });
   }, true);
   addEventListener("focusout", (event) => {
     if (editable(origin(event)) && !editable(event.relatedTarget)) report({ type: "focus", field: null });
@@ -34,6 +38,11 @@
     const element = origin(event);
     if (event.isTrusted && editable(element) && element.matches(":focus")) report({ type: "focus", field: describe(element) });
   }, true);
+
+  /** For text still being written on the phone when a tap elsewhere took the focus away. */
+  globalThis.kagamiruRefocus = () => {
+    if (lastField?.isConnected && document.activeElement === document.body) lastField.focus({ preventScroll: true });
+  };
 
   const pickerFor = (element) => {
     if (element instanceof HTMLOptionElement) element = element.closest("select");

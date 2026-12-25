@@ -19,7 +19,7 @@ export type BrowserState = {
   crashed: boolean;
 };
 
-export type Field = { kind: "text" | "password"; inputMode: string; enterKeyHint: string };
+export type Field = { kind: "text" | "password"; inputMode: string; enterKeyHint: string; multiline: boolean };
 
 export type Picker = {
   id: number;
@@ -80,10 +80,11 @@ export type ClientMessage =
   | { type: "video" }
   | { type: "signal"; peer: number; signal: Signal }
   | { type: "touch"; phase: "touchStart" | "touchMove" | "touchEnd" | "touchCancel"; points: TouchPoint[] }
+  /** Written on the phone. A line break at the end presses Enter, others are part of the text. */
   | { type: "text"; text: string }
   /** From the phone's clipboard. */
   | { type: "paste"; text: string }
-  | { type: "key"; key: "Enter" | "Backspace" | "Tab" | "Escape"; count?: number }
+  | { type: "key"; key: "Enter" | "Backspace" | "Tab" | "Escape" }
   | { type: "navigate"; input: string }
   | { type: "history"; delta: -1 | 1 }
   | { type: "reload" }

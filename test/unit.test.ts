@@ -3,7 +3,6 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { diff } from "../src/client/keyboard.ts";
 import { describe } from "../src/client/meter.ts";
 import { Auth, PAIRING_TTL_MS, SESSION_TTL_MS } from "../src/server/auth.ts";
 import { fromPc, fromPhone } from "../src/server/ice.ts";
@@ -86,12 +85,6 @@ test("tailnet addresses and Serve ownership", () => {
   assert.equal(serveTarget(web({ "/": { Proxy: "http://127.0.0.1:1" } }), 7443), "http://127.0.0.1:1");
   assert.equal(serveTarget(web({ "/": { Proxy: "http://127.0.0.1:1" }, "/x": {} }), 7443), "other");
   assert.equal(serveTarget({ TCP: { 7443: { TCPForward: "x" } } }, 7443), "other");
-});
-
-test("keyboard changes become deletes and inserts", () => {
-  assert.deepEqual(diff("  teh", "  the "), { remove: 2, insert: "he " });
-  assert.deepEqual(diff("ab", "a"), { remove: 1, insert: "" });
-  assert.deepEqual(diff("a", "a😀"), { remove: 0, insert: "😀" });
 });
 
 test("the startup task quotes its paths and escapes them for XML", () => {

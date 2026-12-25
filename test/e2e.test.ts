@@ -42,6 +42,9 @@ const site = createServer((request, response) => {
   const pages: Record<string, string> = {
     "/second": "<title>Second</title>",
     "/remember": `<title>Set</title><script>document.cookie = "kept=1; max-age=9999"; document.cookie = "session=1"</script>`,
+    "/compose": `<title>Compose</title><style>*{margin:0}textarea{display:block;width:100%;height:100px}input{width:40px;height:100px}</style>
+      <textarea oninput="document.title = 'Written ' + JSON.stringify(value)" onkeydown="if (event.key === 'Enter') { event.preventDefault(); document.title = 'Sent ' + JSON.stringify(value); }"></textarea>
+      ${'<input maxlength="1" oninput="nextElementSibling?.focus(); document.title = `Code ${[...document.querySelectorAll(`input`)].map((box) => box.value).join(``)}`" />'.repeat(6)}`,
     "/account": `<title>Account</title><script>document.title = document.cookie.split("; ").sort().join()</script>`,
     "/login": `<title>Login</title><script>
       navigator.credentials.get({ identity: { providers: [{ configURL: "http://localhost:" + location.port + "/idp.json", clientId: "1", nonce: "1" }] } })
@@ -398,7 +401,35 @@ test("a new tab gets the phone's size once more when it is in front, as Chrome f
 test("tapping a field asks for the keyboard", async () => {
   tap(443);
   assert.equal((await next("focus")).field?.kind, "text");
+  const log = async (text: string) =>
+    until(text, async () => (await cdp.send("Runtime.evaluate", { expression: "log.textContent" }, tapped)).result.value === text);
   send({ type: "text", text: "héllo" });
+  await log("text héllo");
+  send({ type: "text", text: " you\n" });
+  await log("enter héllo you");
+});
+
+test("text written on the phone arrives whole, and only a line break at its end is Enter", async () => {
+  send({ type: "newTab", url: `http://${siteUrl}/compose` });
+  await titled("Compose");
+  tap(50);
+  assert.equal((await next("focus")).field?.multiline, true);
+  send({ type: "text", text: "one\ntwo" });
+  await titled(`Written ${JSON.stringify("one\ntwo")}`);
+  send({ type: "text", text: "\nthree\n" });
+  await titled(`Sent ${JSON.stringify("one\ntwo\nthree")}`);
+  // A tap elsewhere takes the focus away, but not the field the text was meant for.
+  tap(400);
+  await until("the field to lose the focus", () => seen.some((message) => message.type === "focus" && !message.field));
+  send({ type: "text", text: "!" });
+  await titled(`Written ${JSON.stringify("one\ntwo\nthree!")}`);
+  // Boxes for a code, each taking one digit and passing the focus on.
+  tap(150, 20);
+  await until("the first box", () => seen.some((message) => message.type === "focus" && message.field?.multiline === false));
+  send({ type: "text", text: "123456" });
+  await titled("Code 123456");
+  send({ type: "closeTab", id: activeTab()!.id });
+  await titled("Fixture");
 });
 
 test("what a page copies reaches the phone, and what the phone pastes reaches the page", async () => {

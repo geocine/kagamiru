@@ -19,8 +19,24 @@ function toast(text: string, stay = false): void {
 const formatSize = (bytes: number): string =>
   bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
 
+/** Has the phone's keyboard cover the app rather than resize it, and keeps its height in `--keyboard`. */
+function followKeyboard(changed: () => void): void {
+  type VirtualKeyboard = EventTarget & { overlaysContent: boolean; boundingRect: DOMRect };
+  const { virtualKeyboard } = navigator as { virtualKeyboard?: VirtualKeyboard };
+  if (virtualKeyboard) virtualKeyboard.overlaysContent = true;
+  const update = () => {
+    const height = virtualKeyboard?.boundingRect.height || innerHeight - visualViewport!.height - visualViewport!.offsetTop;
+    document.documentElement.style.setProperty("--keyboard", `${Math.max(0, height)}px`);
+    changed();
+  };
+  virtualKeyboard?.addEventListener("geometrychange", update);
+  visualViewport!.addEventListener("resize", update);
+  visualViewport!.addEventListener("scroll", update);
+}
+
 function startPairing(): void {
   $("#pair").hidden = false;
+  followKeyboard(() => {});
   const input = $<HTMLInputElement>("#pair-code");
   const token = new URLSearchParams(location.hash.slice(1)).get("token");
   // Out of the address bar and history before anything else happens.
@@ -70,7 +86,7 @@ function startBrowser(): void {
   });
   const send = connection.send.bind(connection);
   const meter = new Meter($("#meter"), connection);
-  const keyboard = new Keyboard($<HTMLInputElement>("#ime"), send);
+  const keyboard = new Keyboard($<HTMLFormElement>("#write"), send, () => makeRoom());
 
   // The page keeps its size while the keyboard is up, as in Chrome. Only a rotation or a real resize changes it.
   let viewport: Viewport | null = null;
@@ -88,15 +104,16 @@ function startBrowser(): void {
     }, 200);
   }).observe(stage);
 
-  // Slide the picture up when the keyboard would cover the field that was tapped.
+  // Slide the picture up when the keyboard, or the bar on top of it, would cover the field that was tapped.
   let shift = 0;
-  function avoidKeyboard(): void {
-    const visible = Math.min(visualViewport!.height, stage.clientHeight);
-    const covered = keyboard.open && visible < stage.clientHeight;
-    shift = covered ? Math.max(0, Math.min(lastTouchY + 60 - visible, stage.clientHeight - visible)) : 0;
+  function makeRoom(): void {
+    const { top } = stage.getBoundingClientRect();
+    const visible = keyboard.open ? Math.max(0, keyboard.top - top) : stage.clientHeight;
+    shift = Math.max(0, Math.min(lastTouchY + 60 - visible, stage.clientHeight - visible));
     video.style.transform = canvas.style.transform = shift ? `translateY(${-shift}px)` : "";
+    document.documentElement.style.setProperty("--covered", `${stage.clientHeight - visible}px`);
   }
-  visualViewport!.addEventListener("resize", avoidKeyboard);
+  followKeyboard(makeRoom);
 
   stage.addEventListener("touchend", () => (lastTouchAt = Date.now()), { passive: true });
   stage.addEventListener("touchstart", (event) => {
@@ -118,11 +135,11 @@ function startBrowser(): void {
         state = message.state;
         return render();
       case "focus":
+        if (!message.field) return keyboard.leave();
+        keyboard.field = message.field;
         // Like Chrome on Android, stay closed when a page focuses a field by itself.
-        if (message.field && (keyboard.open || Date.now() - lastTouchAt < 1_500)) keyboard.show(message.field);
-        else if (message.field) return;
-        else keyboard.hide();
-        return avoidKeyboard();
+        if (keyboard.open || Date.now() - lastTouchAt < 3_000) keyboard.show();
+        return;
       case "picker":
         return showPicker(message.picker, send);
       case "context":
@@ -223,6 +240,7 @@ function startBrowser(): void {
 
   address.addEventListener("focus", () => {
     editingAddress = true;
+    keyboard.hide();
     address.value = address.dataset.url ?? "";
     address.select();
   });
@@ -238,6 +256,7 @@ function startBrowser(): void {
   });
   $("#crashed button").onclick = () => send({ type: "reload" });
   $("#back").onclick = () => send({ type: "history", delta: -1 });
+  $("#keyboard").onclick = () => (keyboard.open ? keyboard.hide() : keyboard.show());
   $("#tabs").onclick = () => showTabs(state, send);
   $("#menu").onclick = () => {
     const prompt = installPrompt;

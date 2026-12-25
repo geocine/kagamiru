@@ -49,6 +49,8 @@ const TELL_COPIED = `(() => {
 const NO_FILE_PICKERS = "for (const name of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']) delete globalThis[name]";
 const KEYS = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27 } as const;
 
+type Send = (method: string, params?: object) => Promise<unknown>;
+
 type Page = {
   id: string;
   session: string;
@@ -124,6 +126,8 @@ export class Browser extends EventEmitter {
   #picker: { session: string; contextId: number } | null = null;
   /** Where the field with the focus is. */
   #focused: { session: string; contextId: number } | null = null;
+  /** Of the page in front, the frame that had it last. */
+  #lastFocused: { session: string; contextId: number } | null = null;
   #prompts = new Map<string, Prompt>();
   /** Names of those on their way, by id. */
   #downloads = new Map<string, string>();
@@ -426,25 +430,10 @@ export class Browser extends EventEmitter {
         return this.#touch(page, message.phase, message.points.map((point) => this.#toPage(page, point)));
       case "text":
         return this.#type(message.text, send);
-      case "paste": {
-        const { session, contextId } = this.#focused ?? {};
-        const expression = `kagamiruPaste(${JSON.stringify(message.text)})`;
-        const pasted = session && (await this.#cdp.send("Runtime.evaluate", { expression, contextId, userGesture: true }, session).catch(() => null));
-        if (!pasted?.result?.value) await send("Input.insertText", { text: message.text });
-        return;
-      }
-      case "key": {
-        const code = { key: message.key, code: message.key, windowsVirtualKeyCode: KEYS[message.key] };
-        for (let i = 0; i < Math.min(message.count ?? 1, 1000); i++) {
-          void send("Input.dispatchKeyEvent", {
-            type: message.key === "Enter" ? "keyDown" : "rawKeyDown",
-            ...code,
-            ...(message.key === "Enter" ? { text: "\r" } : {}),
-          }).catch(() => {});
-          void send("Input.dispatchKeyEvent", { type: "keyUp", ...code }).catch(() => {});
-        }
-        return;
-      }
+      case "paste":
+        return this.#paste(message.text, send);
+      case "key":
+        return this.#press(message.key, send);
       case "navigate": {
         const { errorText } = await send("Page.navigate", { url: resolveAddress(message.input) });
         if (errorText && errorText !== "net::ERR_ABORTED") this.#toast(`Could not open that page (${errorText})`);
@@ -654,17 +643,44 @@ export class Browser extends EventEmitter {
     return { id, x: x * scale, y: y * scale };
   }
 
-  async #type(text: string, send: (method: string, params?: object) => Promise<unknown>): Promise<void> {
-    // One typed character goes in as a key press, because some sites only listen for those.
-    if (/^[\x20-\x7e]$/.test(text)) {
-      const upper = text.toUpperCase();
-      const windowsVirtualKeyCode = /[A-Z0-9 ]/.test(upper) ? upper.charCodeAt(0) : 0;
-      const key = { key: text, windowsVirtualKeyCode };
-      void send("Input.dispatchKeyEvent", { type: "keyDown", ...key, text }).catch(() => {});
-      await send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
-    } else {
-      await send("Input.insertText", { text });
+  async #type(text: string, send: Send): Promise<void> {
+    if (!this.#focused && this.#lastFocused) {
+      const { session, contextId } = this.#lastFocused;
+      await this.#cdp.send("Runtime.evaluate", { expression: "kagamiruRefocus()", contextId }, session).catch(() => {});
     }
+    const enter = text.endsWith("\n");
+    const body = enter ? text.slice(0, -1) : text;
+    // Only as a paste do editors keep line breaks, and chats not send at the first one.
+    if (body.includes("\n")) await this.#paste(body, send);
+    // Something short goes in as key presses: some sites listen for those, or move to the next box after each.
+    else if (/^[\x20-\x7e]{1,32}$/.test(body)) for (const character of body) this.#typeKey(character, send);
+    else if (body) await send("Input.insertText", { text: body });
+    if (!enter) return;
+    // Gives the page time to take in the text, before it is told to act on it.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    this.#press("Enter", send);
+  }
+
+  #typeKey(text: string, send: Send): void {
+    const upper = text.toUpperCase();
+    const windowsVirtualKeyCode = /[A-Z0-9 ]/.test(upper) ? upper.charCodeAt(0) : 0;
+    const key = { key: text, windowsVirtualKeyCode };
+    void send("Input.dispatchKeyEvent", { type: "keyDown", ...key, text }).catch(() => {});
+    void send("Input.dispatchKeyEvent", { type: "keyUp", ...key }).catch(() => {});
+  }
+
+  #press(key: keyof typeof KEYS, send: Send): void {
+    const code = { key, code: key, windowsVirtualKeyCode: KEYS[key] };
+    const down = key === "Enter" ? { type: "keyDown", text: "\r" } : { type: "rawKeyDown" };
+    void send("Input.dispatchKeyEvent", { ...down, ...code }).catch(() => {});
+    void send("Input.dispatchKeyEvent", { type: "keyUp", ...code }).catch(() => {});
+  }
+
+  async #paste(text: string, send: Send): Promise<void> {
+    const { session, contextId } = this.#focused ?? {};
+    const expression = `kagamiruPaste(${JSON.stringify(text)})`;
+    const pasted = session && (await this.#cdp.send("Runtime.evaluate", { expression, contextId, userGesture: true }, session).catch(() => null));
+    if (!pasted?.result?.value) await send("Input.insertText", { text });
   }
 
   #activate(id: string): void {
@@ -672,7 +688,7 @@ export class Browser extends EventEmitter {
     this.releaseTouch();
     if (this.#screencast) void this.#activeSend("Page.stopScreencast");
     this.#activeId = id;
-    this.#focused = null;
+    this.#focused = this.#lastFocused = null;
     this.#message({ type: "focus", field: null });
     this.#pushState();
     void this.#refreshHistory(this.#active!);
@@ -830,6 +846,10 @@ export class Browser extends EventEmitter {
       const page = this.#owners.get(session);
       // The field that asked for files went with its page.
       if (page?.id !== frame.id) return;
+      if (this.#focused && this.#isActive(session)) {
+        this.#focused = null;
+        this.#message({ type: "focus", field: null });
+      }
       page!.location = frame.url + (frame.urlFragment ?? "");
       page!.moves++;
       this.#dropFiles(page!);
@@ -855,7 +875,13 @@ export class Browser extends EventEmitter {
         this.releaseTouch();
         this.#spent = true;
       }
-      if (message.type === "focus") this.#focused = message.field && { session, contextId: executionContextId };
+      if (message.type === "focus") {
+        // Frames report on their own, so one can say it lost the focus after another said it has it.
+        const { session: holder, contextId } = this.#focused ?? {};
+        if (!message.field && holder && (holder !== session || contextId !== executionContextId)) return;
+        this.#focused = message.field && { session, contextId: executionContextId };
+        this.#lastFocused = this.#focused ?? this.#lastFocused;
+      }
       if (message.type === "picker") this.#picker = { session, contextId: executionContextId };
       this.#message(message);
     });
