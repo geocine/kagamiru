@@ -107,9 +107,10 @@ export class Keyboard {
   #update(): void {
     const empty = !this.#input.value;
     this.#erase.hidden = !empty;
-    const submit = this.#form.querySelector<HTMLButtonElement>(".primary")!;
-    submit.querySelector("svg")!.toggleAttribute("hidden", !empty);
-    submit.querySelector("span")!.hidden = empty;
+    const submit = this.#form.querySelector<HTMLButtonElement>(".submit")!;
+    const [enter, send] = submit.querySelectorAll("svg");
+    enter!.toggleAttribute("hidden", !empty);
+    send!.toggleAttribute("hidden", empty);
     submit.ariaLabel = empty ? "Enter" : "Send";
     this.#changed();
   }
